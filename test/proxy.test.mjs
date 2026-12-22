@@ -2319,6 +2319,57 @@ test("returns a retryable detail response while cold resolution continues", asyn
   );
 });
 
+test("returns resource details first while cold media resolution stays in background", async () => {
+  const db = createPlaybackD1();
+  const fixture = createGatedMultiSourceResolve();
+  const env = {
+    PLAYBACK_DB: db,
+    // 生产配置把详情首屏压到 2 秒：上映时间/简介/演员/标签必须先渲染，
+    // 播放源解析不阻塞这一屏。
+    ITEM_DETAIL_RESOLVE_BUDGET_MS: 120,
+  };
+
+  const startedAt = Date.now();
+  const first = await handleProxy(
+    new Request("https://clone.example/Items/42"),
+    env,
+    {},
+    fixture.fetchImpl,
+  );
+  const firstPayload = await first.json();
+  const elapsed = Date.now() - startedAt;
+
+  assert.equal(first.status, 200);
+  await fixture.resolverStarted;
+  assert.ok(elapsed < 2500, `detail took ${elapsed}ms`);
+  assert.equal(firstPayload.ProductionYear, undefined);
+  assert.equal(firstPayload.PremiereDate, undefined);
+  assert.equal(firstPayload.Name, "RCTD-740 Gated result");
+  assert.equal(firstPayload.PlayAccess, "Full");
+  assert.ok(firstPayload.MediaSourceCount >= 1);
+
+  // 详情请求返回后解析任务继续留在后台。下一次点播放（PlaybackInfo）时
+  // 释放解析器，随后应拿到完整多线路，而不是只继承占位源。
+  fixture.releaseResolver();
+  const playback = await handleProxy(
+    new Request("https://clone.example/Items/42/PlaybackInfo", {
+      method: "POST",
+    }),
+    env,
+    {},
+    fixture.fetchImpl,
+  );
+  const playbackPayload = await playback.json();
+  assert.equal(playback.status, 200);
+  assert.equal(playbackPayload.MediaSources.length, fixture.mediaUrls.length);
+  assert.deepEqual(
+    playbackPayload.MediaSources.map((source) =>
+      new URL(source.Path).searchParams.get("source")
+    ).sort(),
+    [...fixture.mediaUrls].sort(),
+  );
+});
+
 test("starts detail source resolution before a slow playback-state read completes", async () => {
   const db = createPlaybackD1({
     firstDelayMs: 220,
@@ -3117,6 +3168,129 @@ test("keeps guest catalog requests anonymous when no shared account is configure
 
   assert.equal(response.status, 200);
   assert.equal(authorization, null);
+});
+
+test("falls back to the public Javtiful catalog when anonymous JavDB is upgraded", async () => {
+  resetEmbyCachesForTests();
+  const catalogHtml = `
+    <article class="video-card">
+      <a href="/zh/100001-test-001-public/preview" class="video-card__thumbnail">
+        <img data-front-lazy-src="/uploads/test-cover.jpg" alt="cover">
+        <span class="video-card__type">Public</span>
+        <span class="video-card__details"><strong>FHD</strong>01:20:00</span>
+      </a>
+      <div class="video-card__copy">
+        <a href="/zh/100001-test-001-public/preview" class="video-card__title" title="TEST-001 Public Movie">TEST-001 Public Movie</a>
+      </div>
+    </article>`;
+  const response = await handleProxy(
+    new Request(
+      "https://clone.example/Items?ParentId=bbjavdb-censored&Limit=1",
+    ),
+    {
+      JAVTIFUL_CATALOG_FALLBACK: "true",
+      JAVDB_API_ORIGIN: "https://upgrade-test.example/api",
+    },
+    {},
+    async (url) => {
+      const target = String(url);
+      if (target.includes("upgrade-test.example/api/v1/movies/latest")) {
+        return new Response(
+          JSON.stringify({
+            success: 0,
+            action: "UpgradeRequired",
+            message: "UpgradeRequired",
+          }),
+          { headers: { "content-type": "application/json" } },
+        );
+      }
+      if (target.startsWith("https://javtiful.com/zh/")) {
+        return new Response(catalogHtml, {
+          headers: { "content-type": "text/html; charset=utf-8" },
+        });
+      }
+      throw new Error(`unexpected fallback request: ${target}`);
+    },
+  );
+
+  const payload = await response.json();
+  assert.equal(response.status, 200);
+  assert.ok(payload.TotalRecordCount >= 1);
+  assert.equal(payload.Items.length, 1);
+  assert.equal(payload.Items[0].Id, "TEST-001");
+  assert.equal(payload.Items[0].Name, "TEST-001 Public Movie");
+  assert.equal(payload.Items[0].PlayAccess, "Full");
+});
+
+test("uses the public Javtiful directory for global search after JavDB upgrades", async () => {
+  resetEmbyCachesForTests();
+  const catalogHtml = `
+    <article class="video-card">
+      <a href="/zh/video/100001/test-001-public" class="video-card__thumbnail">
+        <img data-front-lazy-src="/uploads/test-cover.jpg" alt="cover">
+      </a>
+      <div class="video-card__copy">
+        <a href="/zh/video/100001/test-001-public" class="video-card__title" title="TEST-001 Public Movie">TEST-001 Public Movie</a>
+      </div>
+    </article>`;
+  const response = await handleProxy(
+    new Request("https://clone.example/Items?SearchTerm=TEST-001&Limit=10"),
+    {
+      JAVTIFUL_CATALOG_FALLBACK: "true",
+      JAVDB_API_ORIGIN: "https://upgrade-search.example/api",
+    },
+    {},
+    async (url) => {
+      const target = String(url);
+      if (target.startsWith("https://upgrade-search.example/api/")) {
+        return new Response(
+          JSON.stringify({ action: "UpgradeRequired", message: "UpgradeRequired" }),
+          { headers: { "content-type": "application/json" } },
+        );
+      }
+      if (target === "https://javtiful.com/zh/search?q=TEST-001") {
+        return new Response(catalogHtml, {
+          headers: { "content-type": "text/html; charset=utf-8" },
+        });
+      }
+      throw new Error(`unexpected fallback request: ${target}`);
+    },
+  );
+
+  const payload = await response.json();
+  assert.equal(response.status, 200);
+  assert.equal(payload.Items.length, 1);
+  assert.equal(payload.Items[0].Id, "TEST-001");
+});
+
+test("does not label Javtiful fallback entries as Chinese-subtitled or FC2", async () => {
+  resetEmbyCachesForTests();
+  let javtifulCalls = 0;
+  const fetchImpl = async (url) => {
+    if (String(url).startsWith("https://upgrade-categories.example/api/")) {
+      return new Response(
+        JSON.stringify({ action: "UpgradeRequired", message: "UpgradeRequired" }),
+        { headers: { "content-type": "application/json" } },
+      );
+    }
+    if (String(url).startsWith("https://javtiful.com/")) javtifulCalls += 1;
+    return new Response("unexpected", { status: 404 });
+  };
+  for (const parentId of ["bbjavdb-chinese-playable", "bbjavdb-western"]) {
+    const response = await handleProxy(
+      new Request(`https://clone.example/Items?ParentId=${parentId}&Limit=1`),
+      {
+        JAVTIFUL_CATALOG_FALLBACK: "true",
+        JAVDB_API_ORIGIN: "https://upgrade-categories.example/api",
+      },
+      {},
+      fetchImpl,
+    );
+    const payload = await response.json();
+    assert.equal(response.status, 200);
+    assert.equal(payload.Items.length, 0);
+  }
+  assert.equal(javtifulCalls, 0);
 });
 
 test("maps the playable media library to the playable JavDB filter", async () => {
@@ -7523,8 +7697,12 @@ test("maps a list item id to its number for the anonymous Javtiful fallback", as
       calls.push(target);
       if (target.includes("/v4/movies/35")) {
         return new Response(
-          JSON.stringify({ success: 0, error: "請登錄帳號" }),
-          { status: 401, headers: { "content-type": "application/json" } },
+          JSON.stringify({
+            success: 0,
+            action: "UpgradeRequired",
+            message: "請更新 App 到最新版本後再試",
+          }),
+          { headers: { "content-type": "application/json" } },
         );
       }
       if (target === "https://javtiful.com/zh/search?q=ABF-005") {
@@ -7541,10 +7719,7 @@ test("maps a list item id to its number for the anonymous Javtiful fallback", as
             uploadDate: "2026-01-02T00:00:00Z",
           })}</script>` +
             `<script id="frontWatchConfig">${JSON.stringify({
-              playback: {
-                endpoint: "/zh/video/12345/ABF-005/playback",
-                ticket: "ticket-token",
-              },
+              playback: { ticket: "ticket-token" },
             })}</script>`,
           { headers: { "content-type": "text/html" } },
         );
@@ -7556,7 +7731,7 @@ test("maps a list item id to its number for the anonymous Javtiful fallback", as
           },
         });
       }
-      if (target === `${detailUrl}/playback`) {
+      if (target === "https://javtiful.com/video/12345/playback") {
         return new Response(
           JSON.stringify({
             success: true,

@@ -202,10 +202,15 @@ npx wrangler deploy --config=wrangler.worker.jsonc --dry-run
 | `EMBY_GUEST_TOKEN` | `bbjavdb-guest` | 访客播放会话使用的本地令牌 |
 | `JAVDB_SHARED_USERNAME` | 空 | 可选：服务端自动登录 JavDB 的共享账号；配置后 Emby 访客也能访问详情/搜索 |
 | `JAVDB_SHARED_PASSWORD` | 空 | 与共享账号配套的密码，只放服务端环境变量，不要写进前端或仓库 |
+| `JAVTIFUL_CATALOG_FALLBACK` | `false` | JavDB 匿名目录返回 `UpgradeRequired` 或不可用时，是否用公开 Javtiful 目录填充片库；Worker/Pages 配置已开启 |
+| `ITEM_DETAIL_RESOLVE_BUDGET_MS` | `8000` | 详情请求内等待播放源解析的毫秒数；当前部署设为 `2000`，超时后先返回资源详情并后台继续解析 |
+| `PLAYBACK_INFO_RESOLVE_BUDGET_MS` | `8000` | 点击播放时等待线路解析的毫秒数，与详情首屏预算分开控制 |
 | `EXTRA_MEDIA_HOSTS` | 空 | 额外允许代理的媒体域名，多个域名用英文逗号分隔 |
 | `PROXY_EXTERNAL_MEDIA` | `false` | 是否把白名单外部资源改写到同源媒体代理 |
 | `MEMOJAV_MEDIA_HOSTS` | `video10.memojav.net,*.memojav.net` | MemoJav 短链允许 302 跳转的媒体域名，多个域名用英文逗号分隔 |
 | `MEMOJAV_CACHE_TTL` | `600` | MemoJav 番号解析结果的缓存秒数 |
+
+当 JavDB 匿名目录接口返回 `UpgradeRequired` 或不可用时，Javtiful 公开目录只兜底“有码”“无码”和全局可播放搜索；最多读取 3 个上游列表页。它不会把未知作品误标成“中文字幕”或 FC2。详情元数据从 Javtiful 公开详情页读取，播放线路仍由现有解析链独立解析。
 
 本地 Wrangler 开发可以从示例文件开始：
 
@@ -239,6 +244,12 @@ PROXY_EXTERNAL_MEDIA=false
 1. 服务器地址填写部署后的域名，例如 `https://your-worker.example.com`，不要把 `/emby` 作为必填前缀；兼容层同时接受根路径和 `/emby` 路径。
 2. 用户名和密码默认留空。兼容层会创建无密码的 `JAVDB Guest` 用户并自动签发本地访客令牌；只有需要验证 JAVDB 账号时才填写账号密码。
 3. 进入“步兵JAVDB”虚拟电影库，选择影片即可查看标题、日期、简介、标签、演员和封面；点击播放时客户端会先请求 `PlaybackInfo`，随后访问 `/Videos/{id}/stream`。
+
+当前 Worker/Pages 配置把详情首屏的播放源解析预算压到
+`ITEM_DETAIL_RESOLVE_BUDGET_MS=2000`：打开详情页会先返回上映时间、简介、演员、
+标签和封面等资源详情；冷启动的线路/字幕解析继续在后台执行，点击播放后由
+`PlaybackInfo` 使用更长的 `PLAYBACK_INFO_RESOLVE_BUDGET_MS` 读取完整结果。
+命中缓存时详情页仍会直接显示多线路。
 
 支持的主要接口包括：`/System/Info/Public`、`/Users/AuthenticateByName`、`/Users/{id}/Views`、`/Items`、`/Items/{id}`、`/Items/{id}/Images/Primary`、`/Items/{id}/PlaybackInfo` 和 `/Videos/{id}/stream`。这些接口也覆盖了大多数 Emby 手机、桌面和电视客户端的首次连接流程。
 

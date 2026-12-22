@@ -8294,6 +8294,12 @@ const RESOLVER_SOURCE_TARGET_COUNT = 4;
 const SELF_HOSTED_PAGE_TIMEOUT_MS = 9000;
 const SELF_HOSTED_PAGE_USER_AGENT = "Mozilla/5.0";
 const JAVTIFUL_ORIGIN = "https://javtiful.com";
+// JavDB 的匿名目录接口在上游升级后会返回 UpgradeRequired，导致 Emby
+// 客户端成功登录但片库是 0 部。保留 JavDB 为主源，目录为空时用公开的
+// Javtiful 列表兜底；详情/播放仍走现有番号解析链，不改变播放记录与 302。
+const JAVTIFUL_CATALOG_FALLBACK_DEFAULT = false;
+const JAVTIFUL_CATALOG_MAX_PAGES = 3;
+const JAVTIFUL_CATALOG_TIMEOUT_MS = 12000;
 const GETAV_ORIGIN = GETAV_MEDIA_ORIGIN;
 const JINA_READER_ORIGIN = "https://r.jina.ai";
 const SELF_HOSTED_VARIANT_LIMIT = 8;
@@ -9253,7 +9259,7 @@ function moviesFromPayload(payload) {
 }
 
 function isJavdbAuthRequiredError(error) {
-  return /請登錄帳號|请登录账号|請登錄|请登录|JWTVerificationError/i
+  return /請登錄帳號|请登录账号|請登錄|请登录|JWTVerificationError|UpgradeRequired|請更新\s*App|请更新\s*App|更新 App 到最新版本/i
     .test(String(error instanceof Error ? error.message : error || ""));
 }
 
@@ -10240,9 +10246,8 @@ async function findMovieByExactSearch(
   return null;
 }
 
-// 上游已经把匿名 /v4 详情和精确搜索都切到 JWT。刚从列表/首页点进来的条目
-// 先用进程内缓存兜底；缓存没有时，Javtiful 的公开详情页仍能提供同样的番号
-// 元数据。这里只造最小可用的 Movie，真正的播放源仍走原来的解析链。
+// 上游已经把匿名 /v4 详情和精确搜索都切到 JWT。Javtiful 的公开详情页仍能
+// 提供番号元数据；播放源由 resolveVideo 单独处理，不能让详情请求同步等待线路探测。
 async function fallbackJavtifulMovie(id, env, fetchImpl) {
   const cachedNumber = MOVIE_ID_TO_NUMBER_CACHE.read(String(id || ""));
   let edgeNumber;
@@ -10293,12 +10298,8 @@ async function fallbackJavtifulMovie(id, env, fetchImpl) {
     has_cnsub: false,
   };
   if (!movie.id || !movie.title) return null;
-  // 只有拿到至少一条真实可播线路时才把它当成匿名兜底元数据，避免上游
-  // 资源页 404 / 无播放时把占位条目缓存成“可播”。
-  const variants = await loadJavtifulVariants(number, fetchImpl).catch(() => []);
-  if (!Array.isArray(variants) || !variants.length) return null;
-  // 详情页、图片、字幕和 PlaybackInfo 都会重新取元数据；写入同一份进程内
-  // 缓存，避免每次点击都重新抓公开页面。
+  // 目录条目已经来自公开可播放列表。这里缓存元数据即可，后续详情响应先
+  // 返回标题/封面，PlaybackInfo 再独立解析并校验可用线路。
   MOVIE_CACHE.write(movieCacheKey(id, env, ""), movie);
   MOVIE_CACHE.write(movieCacheKey(movie.id, env, ""), movie);
   return movie;
@@ -10594,6 +10595,171 @@ async function getMoviePage(query, env, fetchImpl, token = "", options = {}) {
   });
 }
 
+function javtifulCatalogFallbackEnabled(env = {}) {
+  const value = String(
+    env.JAVTIFUL_CATALOG_FALLBACK ?? JAVTIFUL_CATALOG_FALLBACK_DEFAULT,
+  ).trim().toLowerCase();
+  return !["0", "false", "no", "off"].includes(value);
+}
+
+function javtifulCatalogPath(library) {
+  if (library?.id === CENSORED_LIBRARY_ID) return "/zh/censored";
+  if (library?.id === UNCENSORED_LIBRARY_ID) return "/zh/uncensored";
+  if (library?.id === PLAYABLE_SEARCH_LIBRARY_ID) return "/zh/videos";
+  return "";
+}
+
+function decodeHtmlEntities(value) {
+  return String(value || "")
+    .replace(/&amp;/gi, "&")
+    .replace(/&quot;/gi, '"')
+    .replace(/&#39;|&apos;/gi, "'")
+    .replace(/&lt;/gi, "<")
+    .replace(/&gt;/gi, ">");
+}
+
+function durationMinutesFromText(value) {
+  const parts = String(value || "").trim().split(":").map(Number);
+  if (parts.some((part) => !Number.isFinite(part))) return 0;
+  if (parts.length === 3) {
+    return Math.round((parts[0] * 3600 + parts[1] * 60 + parts[2]) / 60);
+  }
+  if (parts.length === 2) return Math.round(parts[0] + parts[1] / 60);
+  return 0;
+}
+
+// 解析 Javtiful 公开列表的 video-card。该兜底只负责提供条目和封面，
+// 不把列表页里的缩略图当成播放地址；真正播放仍由番号解析和现有媒体源处理。
+function parseJavtifulCatalogMovies(html, library) {
+  const movies = [];
+  const seen = new Set();
+  const articlePattern = /<article\b[^>]*class=["'][^"']*\bvideo-card\b[^"']*["'][^>]*>([\s\S]*?)<\/article>/gi;
+  for (const match of String(html || "").matchAll(articlePattern)) {
+    const card = match[1] || "";
+    const titleMatch = card.match(
+      /class=["'][^"']*video-card__title[^"']*["'][^>]*title=["']([^"']+)["']/i,
+    );
+    const link = [...card.matchAll(/href=["']([^"']+)["']/gi)]
+      .map((item) => decodeHtmlEntities(item[1]))
+      .find((value) => value.includes("/preview") || /\/zh\/video\//i.test(value));
+    if (!titleMatch || !link) continue;
+
+    const title = decodeHtmlEntities(titleMatch[1]).trim();
+    const number = movieNumberFromText(title);
+    if (!number) continue;
+    const id = number;
+    if (seen.has(id)) continue;
+
+    const imageMatch = card.match(
+      /data-front-lazy-src=["']([^"']+)["']|<img[^>]+src=["']([^"']+)["']/i,
+    );
+    const typeMatch = card.match(
+      /class=["'][^"']*video-card__type[^"']*["'][^>]*>([^<]+)/i,
+    );
+    const durationMatch = card.match(
+      /class=["'][^"']*video-card__details[^"']*["'][^>]*>[\s\S]*?<\/strong>\s*([^<]+)/i,
+    );
+    const cover = absoluteHttpUrl(
+      decodeHtmlEntities(imageMatch?.[1] || imageMatch?.[2] || ""),
+      JAVTIFUL_ORIGIN,
+    );
+    const type = decodeHtmlEntities(typeMatch?.[1] || "").trim();
+    const movie = {
+      id,
+      number,
+      title,
+      origin_title: title,
+      cover_url: cover,
+      release_date: "",
+      duration: durationMinutesFromText(durationMatch?.[1] || ""),
+      actors: [],
+      tags: type ? [type] : [],
+      can_play: true,
+      has_cnsub: false,
+      javtiful_url: absoluteHttpUrl(
+        link,
+        JAVTIFUL_ORIGIN,
+      ),
+    };
+    seen.add(id);
+    movies.push(movie);
+  }
+  return movies;
+}
+
+async function javtifulCatalogMovies(
+  library,
+  searchTerm,
+  requiredCount,
+  env,
+  fetchImpl,
+  deadline = 0,
+) {
+  if (!javtifulCatalogFallbackEnabled(env)) {
+    return { movies: [], exhausted: true };
+  }
+
+  const keyword = String(searchTerm || "").trim().toLowerCase();
+  const supportsFallback = keyword
+    ? library?.id === PLAYABLE_SEARCH_LIBRARY_ID
+    : Boolean(javtifulCatalogPath(library));
+  if (!supportsFallback) {
+    return { movies: [], exhausted: true };
+  }
+  const exactCode = exactSearchCode(searchTerm);
+  const movies = [];
+  const seen = new Set();
+  let exhausted = false;
+
+  for (let page = 1; page <= JAVTIFUL_CATALOG_MAX_PAGES; page += 1) {
+    const url = new URL(
+      keyword ? "/zh/search" : javtifulCatalogPath(library),
+      JAVTIFUL_ORIGIN,
+    );
+    if (keyword) url.searchParams.set("q", searchTerm);
+    if (page > 1) url.searchParams.set("page", String(page));
+
+    const remaining = deadline > 0 ? deadline - Date.now() : JAVTIFUL_CATALOG_TIMEOUT_MS;
+    if (remaining <= 0) break;
+    let html;
+    try {
+      html = await fetchSelfHostedPageText(
+        fetchImpl,
+        url,
+        { accept: "text/html", "user-agent": SELF_HOSTED_PAGE_USER_AGENT },
+        Math.min(JAVTIFUL_CATALOG_TIMEOUT_MS, remaining),
+        { maxAttempts: 1 },
+      );
+    } catch {
+      break;
+    }
+
+    const pageMovies = parseJavtifulCatalogMovies(html, library);
+    if (!pageMovies.length) {
+      exhausted = true;
+      break;
+    }
+    for (const movie of pageMovies) {
+      const code = movieNumber(movie);
+      const haystack = `${code} ${movie.title}`.toLowerCase();
+      if (keyword && exactCode && code !== exactCode) continue;
+      if (keyword && !exactCode && !haystack.includes(keyword)) continue;
+      const key = String(movie.id || movie.number || "");
+      if (!key || seen.has(key)) continue;
+      seen.add(key);
+      movies.push(movie);
+      if (movies.length >= requiredCount) break;
+    }
+    if (movies.length >= requiredCount) break;
+    if (pageMovies.length < 1) {
+      exhausted = true;
+      break;
+    }
+  }
+
+  return { movies, exhausted: exhausted || movies.length < requiredCount };
+}
+
 // 抓取分类/搜索结果（不依赖具体客户端地址，所以可以整块缓存复用）。
 // 过滤、去重、排序都基于原始影片对象，映射成 Emby 条目放到每次请求里做。
 async function loadMovieCatalogPage(options) {
@@ -10682,6 +10848,25 @@ async function loadMovieCatalogPage(options) {
       }).then(moviesFromPayload),
       collect,
     });
+  }
+
+  // JavDB 的公开目录接口升级后可能对匿名请求返回 UpgradeRequired，
+  // fetchPagesInParallel 会把这类失败降级成“没有结果”，而 WWPlayer 看到的
+  // 就是已登录但 0 部影片。只有主目录完全没有返回条目时才启用公开目录兜底，
+  // 不混入正常 JavDB 结果，也不改变已有排序和播放解析。
+  if (matchingMovies.length === 0 && javtifulCatalogFallbackEnabled(env)) {
+    const fallback = await javtifulCatalogMovies(
+      library,
+      searchTerm,
+      Math.max(1, requiredCount),
+      env,
+      fetchImpl,
+      deadline,
+    );
+    if (fallback.movies.length) {
+      collect(fallback.movies);
+      sourceExhausted = fallback.exhausted;
+    }
   }
 
   const sortedMovies = needsFullCatalog
@@ -11476,9 +11661,13 @@ async function loadJavtifulTicketVariants(detailUrl, pageHtml, pageHeaders, fetc
   const setCookie = csrfResponse.headers.get("set-cookie");
   if (!csrfToken || !setCookie) return [];
 
+  const detailPath = new URL(detailUrl).pathname;
+  const videoId = detailPath.match(/\/video\/(\d+)(?:\/|$)/i)?.[1];
   const endpoint = playback.endpoint && playback.endpoint.startsWith("/")
     ? playback.endpoint
-    : new URL(new URL(detailUrl).pathname + "/playback", JAVTIFUL_ORIGIN).pathname;
+    : videoId
+      ? `/video/${videoId}/playback`
+      : `${detailPath.replace(/\/$/, "")}/playback`;
   const response = await fetchImpl(new URL(endpoint, JAVTIFUL_ORIGIN), {
     method: "POST",
     headers: {
