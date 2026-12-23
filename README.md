@@ -361,10 +361,12 @@ npx wrangler pages functions build --outdir=.wrangler/pages-functions-build
 - 若上游拒绝持久化的匿名设备签名（`Invalid Signature` / `DeviceExpired`），服务会清除旧凭据并重新登记匿名设备，再重试请求。
 - JavDB API 搜索和详情仍要求 JWT 时，搜索改用 JavDB 公开网页，详情改用公开影片页补齐番号、封面、上映日期、演员、标签和预览艺术图；播放线路继续走现有解析链。
 - 搜索同时合并 API 与 JavDB 公开网页结果；直连返回登录页时通过 Jina 的 HTML 响应读取公开卡片，并按来源分页状态扫描，避免 API 成功但返回空列表时客户端显示 0 项。只有识别到公开搜索结果页、空结果页或影片卡片时才接受网页结果；登录页/限流页不会冒充“0 条”，两路都暂时不可用且没有可返回资源时会返回 502 供客户端重试。
+- `RCTD`、`FC2` 等番号前缀搜索改为按需分页，避免首屏全量扫目录；公开 JavDB 的后续页统一走 `/search?page=N&q=...`，不再误请求首页并混入无关影片。
+- GetAV 的加密 `static.worldstatic.com` HLS 清单使用低开销紧凑代理地址重写，保留 AES 密钥、加密标记和 Range 行为，降低千段以上清单触发 Worker 1102 的概率。
 - Javtiful 不再作为片库或搜索兜底，只保留为现有播放线路解析来源。
 - 加入 JavDB 公共封面域名白名单，修复客户端搜索结果和片库列表封面空白；升级列表缓存版本，避免旧部署留下的空搜索快照影响带排序的番号搜索。
 
-播放源说明：旧解析地址 `catembylegacy.fastcdn.dpdns.org` 目前会把解析请求重定向到 `/about`。`JAVSTRM_ORIGIN` 指向的独立 Worker 需要单独部署和配置 JavDB 授权，当前 Cloudflare 账号中没有该 Worker。因此像 RCTD-740 这类资源目前只会返回本服务实际解析到的 GetAV 清晰度，服务器 GG、fcjav 和 javgg 线路需要恢复可用的 Javstrm 解析服务后才能出现。
+上游说明：片目目录和匿名搜索使用 JavDB 公开网页（`javdb.com`）；默认 App API 地址是 `https://jdforrepam.com/api`，但 Worker/Pages 的访客搜索配置为只读公开网页。播放解析主地址来自 `UPSTREAM_ORIGIN`，当前默认是 `catembylegacy.fastcdn.dpdns.org`；截至 2026-12-23，直接请求该域名返回 Cloudflare 403 挑战。GetAV 补源来自 `getav.net`，通过 Jina/Microlink 页面读取；独立 Javstrm 解析器只有在配置有效的 `JAVSTRM_ORIGIN` 后才会参与，因此未恢复时不会出现服务器 GG、fcjav、javgg 的公共解析线路。
 
 ### 2026-11-19
 

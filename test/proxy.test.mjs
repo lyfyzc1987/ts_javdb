@@ -2421,6 +2421,88 @@ test("expands single-character searches with a wildcard and a larger page size",
   }
 });
 
+test("searches a bare alphanumeric movie prefix incrementally", async () => {
+  const searchCalls = [];
+  const movies = Array.from({ length: 50 }, (_, index) => ({
+    id: `rctd-${index}`,
+    number: `RCTD-${String(index).padStart(3, "0")}`,
+    title: `RCTD-${String(index).padStart(3, "0")}`,
+    can_play: true,
+  }));
+  const response = await handleProxy(
+    new Request(
+      "https://clone.example/emby/Items?SearchTerm=rctd&Recursive=true&IncludeItemTypes=Movie&Limit=10",
+    ),
+    {},
+    {},
+    async (url) => {
+      const target = new URL(String(url));
+      if (target.hostname === "javdb.com") {
+        return new Response('<html><body><div class="empty-message">No results</div></body></html>', {
+          headers: { "content-type": "text/html; charset=utf-8" },
+        });
+      }
+      if (target.pathname.endsWith("/v2/search")) {
+        searchCalls.push(target);
+      }
+      return new Response(
+        JSON.stringify({ success: 1, data: { movies } }),
+        { headers: { "content-type": "application/json" } },
+      );
+    },
+  );
+
+  const payload = await response.json();
+  assert.equal(response.status, 200);
+  assert.equal(payload.Items.length, 10);
+  assert.equal(payload.Items[0].Name.startsWith("RCTD-"), true);
+  assert.equal(searchCalls.length, 1);
+  assert.equal(searchCalls[0].searchParams.get("q"), "rctd");
+});
+
+test("keeps public JavDB prefix pagination on the search route", async () => {
+  const requests = [];
+  const pageHtml = (page) => {
+    const cards = Array.from({ length: 20 }, (_, index) => {
+      const number = `RCTD-${page}${String(index).padStart(2, "0")}`;
+      return `<a href="/v/${number}" class="box"><div class="cover"><span class="tag-can-play">Playable</span></div><div class="video-title"><strong>${number}</strong> Public result</div></a>`;
+    }).join("");
+    const next = page === 1
+      ? '<a href="/search?page=2&amp;q=rctd">Next</a>'
+      : "";
+    return `<html><div class="movie-list">${cards}</div>${next}</html>`;
+  };
+
+  const response = await handleProxy(
+    new Request(
+      "https://clone.example/Items?SearchTerm=rctd&Recursive=true&IncludeItemTypes=Movie&StartIndex=20&Limit=10",
+    ),
+    { JAVDB_PUBLIC_SEARCH_ONLY: "true" },
+    {},
+    async (url) => {
+      const target = new URL(String(url));
+      assert.equal(target.pathname, "/search");
+      assert.equal(target.searchParams.get("q"), "rctd");
+      const page = Number(target.searchParams.get("page") || 1);
+      requests.push({ page, path: target.pathname });
+      if (page <= 2) {
+        return new Response(pageHtml(page), {
+          headers: { "content-type": "text/html; charset=utf-8" },
+        });
+      }
+      return new Response('<html><div class="empty-message">No results</div></html>', {
+        headers: { "content-type": "text/html; charset=utf-8" },
+      });
+    },
+  );
+
+  const payload = await response.json();
+  assert.equal(response.status, 200);
+  assert.equal(payload.Items.length, 10);
+  assert.equal(payload.Items[0].Name.startsWith("RCTD-2"), true);
+  assert.equal(requests.some((request) => request.page === 2), true);
+});
+
 test("returns every playable movie for a global search without a ParentId", async () => {
   const filters = [];
   const movies = [
@@ -17417,6 +17499,49 @@ test("rewrites an unchanged inline HLS manifest once and refires when it changes
   assert.match(changed, /creativegrowthworld\.site/);
   assert.doesNotMatch(changed, /tiktokcdn\.com/);
   assert.equal(rewrittenHlsCacheStatsForTests().misses, 2);
+});
+
+test("rewrites GetAV delivery playlists with compact encrypted segment URLs", () => {
+  const manifestUrl =
+    "https://static.worldstatic.com/cdn/assets/deliveries/v2/video/index.txt?e=2104450940";
+  const requestUrl =
+    "https://clone.example/Videos/42/stream.m3u8?api_key=guest";
+  const key =
+    "/cdn/assets/deliveries/v2/key/glyph.woff?e=2104450940";
+  const segment = (index) =>
+    `/cdn/assets/deliveries/v2/segment-${index}/seg-${index}.woff2?e=2104450940`;
+  const playlist = [
+    "#EXTM3U",
+    "#EXT-X-VERSION:3",
+    `#EXT-X-KEY:METHOD=AES-128,URI=\"${key}\",IV=0x1234`,
+    ...Array.from({ length: 1584 }, (_, index) =>
+      `#EXTINF:6.000000,\n${segment(index)}`
+    ),
+    "#EXT-X-ENDLIST",
+  ].join("\n");
+
+  const rewritten = rewriteHlsManifestCachedForTests(
+    playlist,
+    manifestUrl,
+    requestUrl,
+    0,
+  );
+  const segmentUrls = rewritten.match(/kind=segment&encrypted=1/g) || [];
+  assert.equal(segmentUrls.length, 1584);
+  assert.doesNotMatch(rewritten, /https%3A%2F%2Fstatic\.worldstatic\.com/);
+
+  const keyLine = rewritten.split("\n").find((line) => line.startsWith("#EXT-X-KEY:"));
+  const keyUrl = new URL(keyLine.match(/URI=\"([^\"]+)/)[1]);
+  assert.equal(keyUrl.searchParams.get("kind"), "key");
+  assert.equal(keyUrl.searchParams.get("url"), `https://static.worldstatic.com${key}`);
+
+  const firstSegmentUrl = new URL(
+    rewritten.split("\n").find((line) => line.includes("kind=segment&encrypted=1")),
+  );
+  assert.equal(firstSegmentUrl.searchParams.get("kind"), "segment");
+  assert.equal(firstSegmentUrl.searchParams.get("encrypted"), "1");
+  assert.equal(firstSegmentUrl.searchParams.get("url"),
+    `https://static.worldstatic.com${segment(0)}`);
 });
 
 test("accounts for both stored HLS manifest strings in cache byte limits", () => {

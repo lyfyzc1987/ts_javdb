@@ -199,7 +199,7 @@ const HLS_PLAYLIST_SCAN_MAX_LINES = 128;
 const ITEM_DTO_ETAG_VERSION = "item-dto-v41";
 // 部署标记：客户端忽略这个未知字段，运维侧可据此确认“新代码是否真的上线”，
 // 用来区分“修了没生效”和“根本没部署”。
-const SERVER_BUILD_ID = "2026-10-24-no-auto-line-118";
+const SERVER_BUILD_ID = "2026-12-23-rctd-hls-compact-1";
 // 播放源还没解析完的详情 DTO 会带上“时间桶”参与 ETag 计算：同一个桶内
 // ETag 稳定（客户端可以正常命中 304），跨桶后 ETag 必然变化。
 // Emby 客户端会把整份 DTO 缓存在本地库里，只有 ETag 变化才会真正替换缓存；
@@ -7594,6 +7594,82 @@ function hlsSegmentDirectUrl(line, baseUrl, requestUrl, depth, encrypted) {
   return target.toString();
 }
 
+function rewriteGetavDeliveryPlaylist(source, baseUrl, requestUrl, depth) {
+  let base;
+  let requestOrigin;
+  try {
+    base = new URL(String(baseUrl || ""));
+    requestOrigin = new URL(String(requestUrl || "")).origin;
+  } catch {
+    return null;
+  }
+  if (
+    base.hostname !== "static.worldstatic.com" ||
+    !base.pathname.includes("/cdn/assets/deliveries/v2/") ||
+    !source.includes("#EXT-X-KEY:") ||
+    !/\/seg-\d+\.woff2(?:\?|$)/i.test(source)
+  ) {
+    return null;
+  }
+
+  const proxyPath = publicRoutePath(requestUrl, "/emby-media/");
+  const proxyBase = `${requestOrigin}${proxyPath}?url=`;
+  const childDepth = Math.min(MAX_HLS_REWRITE_DEPTH, Math.max(0, depth) + 1);
+  const encodeCompactTarget = (target) => target.replace(/[%?&# +]/g, (char) =>
+    `%${char.charCodeAt(0).toString(16).toUpperCase().padStart(2, "0")}`
+  );
+  const compactChildUrl = (value, kind, encrypted = false) => {
+    const raw = String(value || "").trim();
+    let target;
+    if (raw.startsWith("/cdn/assets/deliveries/v2/")) {
+      target = `${base.origin}${raw}`;
+    } else if (raw.startsWith(`${base.origin}/cdn/assets/deliveries/v2/`)) {
+      target = raw;
+    } else {
+      return null;
+    }
+    return `${proxyBase}${encodeCompactTarget(target)}&depth=${childDepth}&hls=1&kind=${kind}` +
+      (encrypted ? "&encrypted=1" : "");
+  };
+
+  const output = [];
+  let encrypted = false;
+  for (const rawLine of source.replace(/\r\n?/g, "\n").split("\n")) {
+    const line = rawLine.trim();
+    if (!line) {
+      output.push(rawLine);
+      continue;
+    }
+    if (line.startsWith("#")) {
+      if (/^#EXT-X-KEY:/i.test(line)) {
+        const method = /\bMETHOD=([^,]+)/i.exec(line)?.[1] || "";
+        encrypted = method.trim().toUpperCase() === "AES-128";
+        output.push(rawLine.replace(
+          /(\bURI\s*=\s*)(?:"([^"]*)"|'([^']*)'|([^,]*))/i,
+          (match, prefix, doubleQuoted, singleQuoted, unquoted) => {
+            const value = doubleQuoted ?? singleQuoted ?? String(unquoted || "").trim();
+            const rewritten = compactChildUrl(value, "key") ||
+              hlsProxyUrl(value, baseUrl, requestUrl, depth, {
+                hls: true,
+                kind: "key",
+              });
+            if (doubleQuoted !== undefined) return `${prefix}"${rewritten}"`;
+            if (singleQuoted !== undefined) return `${prefix}'${rewritten}'`;
+            return `${prefix}${rewritten}`;
+          },
+        ));
+      } else {
+        output.push(rawLine);
+      }
+      continue;
+    }
+
+    output.push(compactChildUrl(line, "segment", encrypted) ||
+      hlsSegmentDirectUrl(line, baseUrl, requestUrl, depth, encrypted));
+  }
+  return output.join("\n");
+}
+
 function hlsExtInfSeconds(line) {
   const match = /^#EXTINF:\s*([^,]+)/i.exec(String(line || ""));
   if (!match) return 0;
@@ -7676,6 +7752,15 @@ function rewriteHlsManifest(playlist, manifestUrl, requestUrl, depth, options = 
   const source = String(playlist || "");
   if (!source.trimStart().startsWith("#EXTM3U")) {
     return source;
+  }
+  if (hlsVirtualSplitParts === 0) {
+    const getavRewrite = rewriteGetavDeliveryPlaylist(
+      source,
+      manifestUrl,
+      requestUrl,
+      depth,
+    );
+    if (getavRewrite !== null) return getavRewrite;
   }
   const baseUrl = String(manifestUrl || upstreamOrigin({}));
   const splitParts = options.virtualSplit === false
@@ -9647,6 +9732,11 @@ function exactSearchCode(searchTerm) {
   return movieNumberFromText(String(searchTerm || "").trim());
 }
 
+function isMovieNumberPrefixSearch(searchTerm) {
+  const term = String(searchTerm || "").trim();
+  return /^[a-z]{2,6}\d{0,4}$/i.test(term) && !exactSearchCode(term);
+}
+
 // 上游对“单个汉字/单字母”这种极短关键词直接返回 0 条（实测 q=母 → 0 条，
 // q=人 / q=大 / q=A / q=1 同样为 0），必须补通配符才搜得到（q=母* → 950 条）。
 // 多字符关键词加不加 "*" 结果数量一致（母亲 / 温泉 / 时间停止 / nsps 实测相同），
@@ -9786,7 +9876,7 @@ function parseJavdbPublicSearchPage(html, currentPage = 1) {
 }
 
 async function fetchJavdbPublicSearchPage(searchTerm, page, fetchImpl, deadline = 0) {
-  const url = new URL(page > 1 ? "/" : "/search", JAVDB_PUBLIC_ORIGIN);
+  const url = new URL("/search", JAVDB_PUBLIC_ORIGIN);
   url.searchParams.set("q", String(searchTerm || "").trim());
   if (page > 1) url.searchParams.set("page", String(page));
   const pageBudget = () => deadline > 0
@@ -11216,7 +11306,7 @@ async function getMoviePage(query, env, fetchImpl, token = "", options = {}) {
   // 一旦客户端明确要求“按年份/名称”等排序，就抓全量后再排序分页，保证排序真的生效。
   const needsFullCatalog =
     !isNaturalCatalogOrder(sortComparators, sortOrder) ||
-    (Boolean(searchTerm) && !fastSearch);
+    (Boolean(searchTerm) && !fastSearch && !isMovieNumberPrefixSearch(searchTerm));
   const upstreamToken = await apiToken(token, env, fetchImpl);
 
   // 同一页数据短时间内直接复用：客户端返回再进、翻页回退、重复请求都不再回源。
