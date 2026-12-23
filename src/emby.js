@@ -19424,6 +19424,32 @@ async function handleEmbyInternal(request, env = {}, fetchImpl = fetch, ctx = nu
       if (wantsFavoriteOnly(query)) {
         return jsonResponse(await favoriteItemsPage(query, env, fetchImpl, token));
       }
+      const bridgeOrigin = String(env.JAVDB_SEARCH_BRIDGE_ORIGIN || "").trim();
+      if (bridgeOrigin && (query.get("SearchTerm") || query.get("searchTerm"))) {
+        try {
+          const bridgeUrl = new URL("/emby/Items", bridgeOrigin);
+          bridgeUrl.search = url.search;
+          const bridgeResponse = await fetchImpl(bridgeUrl.toString(), {
+            headers: { accept: "application/json" },
+          });
+          if (bridgeResponse.ok) {
+            const bridged = await bridgeResponse.json();
+            if (Array.isArray(bridged?.Items)) {
+              const workerState = await readPlaybackState(env, token);
+              bridged.Items = bridged.Items.map((item) => {
+                const workerItem = {
+                  ...item,
+                  UserData: userDataForRecord(workerState[item.Id]),
+                };
+                return attachPlaybackUserData(workerItem, workerState);
+              });
+              return jsonResponse(bridged);
+            }
+          }
+        } catch {
+          // Fall back to the local resolver if the optional Pages search bridge is down.
+        }
+      }
       // 点击演员后的“该演员出演作品”列表：客户端会带 PersonIds=person:<演员名>。
       // 走专门的演员检索，只返回可播放作品；没有 PersonIds 才是普通浏览/搜索。
       if (query.has("PersonIds") && !query.get("SearchTerm")) {

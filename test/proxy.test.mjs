@@ -1534,6 +1534,39 @@ test("uses public JavDB HTML directly for guest searches when configured", async
   assert.equal(publicCalls, 1);
 });
 
+test("uses the optional Pages search bridge without copying its playback state", async () => {
+  let bridgeCalls = 0;
+  const response = await handleProxy(
+    new Request(
+      "https://worker.example/emby/Items?SearchTerm=RCTD-740&IncludeItemTypes=Movie&Limit=5",
+    ),
+    { JAVDB_SEARCH_BRIDGE_ORIGIN: "https://pages-search.example" },
+    {},
+    async (url) => {
+      const target = new URL(String(url));
+      bridgeCalls += 1;
+      assert.equal(target.hostname, "pages-search.example");
+      assert.equal(target.pathname, "/emby/Items");
+      assert.equal(target.searchParams.get("SearchTerm"), "RCTD-740");
+      return new Response(JSON.stringify({
+        Items: [{
+          Id: "NQ7Mdg",
+          Name: "RCTD-740 result",
+          UserData: { PlaybackPositionTicks: 9_000_000_000, IsFavorite: true },
+        }],
+        TotalRecordCount: 1,
+        StartIndex: 0,
+      }));
+    },
+  );
+  const payload = await response.json();
+
+  assert.equal(response.status, 200);
+  assert.equal(bridgeCalls, 1);
+  assert.equal(payload.Items[0].UserData.PlaybackPositionTicks, 0);
+  assert.equal(payload.Items[0].UserData.IsFavorite, false);
+});
+
 test("uses complete JavDB API pages without adding a Jina request for each page", async () => {
   resetEmbyCachesForTests();
   const publicPages = [];
