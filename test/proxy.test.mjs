@@ -2027,6 +2027,34 @@ test("reports the exact search count after filtering fuzzy results", async () =>
   assert.deepEqual(payload.Items.map((item) => item.Id), ["NQ7Mdg"]);
 });
 
+test("keeps exact-code search results when the client requests sorting", async () => {
+  const movies = [
+    {
+      id: "NQ7Mdg",
+      number: "RCTD-740",
+      title: "Exact result",
+      can_play: true,
+      has_cnsub: true,
+    },
+  ];
+  const response = await handleProxy(
+    new Request(
+      "https://clone.example/emby/Items?SearchTerm=RCTD-740&Recursive=true&IncludeItemTypes=Movie&Limit=20&SortBy=SortName&SortOrder=Ascending",
+    ),
+    {},
+    {},
+    async () => new Response(
+      JSON.stringify({ success: 1, data: { movies } }),
+      { headers: { "content-type": "application/json" } },
+    ),
+  );
+
+  const payload = await response.json();
+  assert.equal(response.status, 200);
+  assert.equal(payload.TotalRecordCount, 1);
+  assert.deepEqual(payload.Items.map((item) => item.Id), ["NQ7Mdg"]);
+});
+
 test("expands single-character searches with a wildcard and a larger page size", async () => {
   const searchCalls = [];
   const movies = [
@@ -13553,6 +13581,35 @@ test("serves a movie primary image through the Emby endpoint", async () => {
 
   assert.equal(response.status, 200);
   assert.equal(imageUrl, "https://jdforrepam.com/covers/test.jpg");
+  assert.equal(response.headers.get("content-type"), "image/jpeg");
+  assert.deepEqual(new Uint8Array(await response.arrayBuffer()), imageBytes);
+});
+
+test("serves JavDB public covers through the Emby image endpoint", async () => {
+  const imageBytes = new Uint8Array([255, 216, 255, 217]);
+  const movie = {
+    id: "42",
+    number: "TEST-042",
+    cover_url: "https://c0.jdbstatic.com/covers/te/TEST042.jpg",
+  };
+  const response = await handleProxy(
+    new Request("https://clone.example/Items/42/Images/Primary?tag=42"),
+    {},
+    {},
+    async (url) => {
+      const target = String(url);
+      if (target.includes("/v4/movies/42")) {
+        return new Response(
+          JSON.stringify({ success: 1, data: { movie } }),
+          { headers: { "content-type": "application/json" } },
+        );
+      }
+      assert.equal(target, movie.cover_url);
+      return new Response(imageBytes, { headers: { "content-type": "image/jpeg" } });
+    },
+  );
+
+  assert.equal(response.status, 200);
   assert.equal(response.headers.get("content-type"), "image/jpeg");
   assert.deepEqual(new Uint8Array(await response.arrayBuffer()), imageBytes);
 });

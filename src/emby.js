@@ -87,6 +87,7 @@ const MEDIA_HOSTS = new Set([
   "fast-stream.jav.si",
   "javtiful.com",
   "jdforrepam.com",
+  "c0.jdbstatic.com",
   "lh3.googleusercontent.com",
   "tp.spfcas.com",
   "h1.gzankun.com",
@@ -11100,7 +11101,8 @@ async function getMoviePage(query, env, fetchImpl, token = "", options = {}) {
 
   // 同一页数据短时间内直接复用：客户端返回再进、翻页回退、重复请求都不再回源。
   const cacheKey = [
-    "movie-page-v2",
+    // 版本化列表键，避免旧部署留下的空/缺量快照继续被新客户端命中。
+    "movie-page-v3",
     apiOrigin(env),
     upstreamToken ? "u" : "g",
     requestedParentId,
@@ -11139,7 +11141,7 @@ async function getMoviePage(query, env, fetchImpl, token = "", options = {}) {
   };
   // 全量扫描的结果与 StartIndex 无关：整轮只扫一次，翻页从窗口里切。
   const scanWindowKey = [
-    "movie-scan-v1",
+    "movie-scan-v2",
     apiOrigin(env),
     upstreamToken ? "u" : "g",
     requestedParentId,

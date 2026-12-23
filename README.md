@@ -356,6 +356,7 @@ npx wrangler pages functions build --outdir=.wrangler/pages-functions-build
 - JavDB App API 改用当前 `X-JD v2` 签名：首次遇到旧签名 `UpgradeRequired` 时，服务端自动登记匿名设备，设备凭据只保存在服务端 D1/内存中，不需要真实 JavDB 账号。
 - JavDB API 搜索和详情仍要求 JWT 时，搜索改用 JavDB 公开网页，详情改用公开影片页补齐番号、封面、上映日期、演员、标签和预览艺术图；播放线路继续走现有解析链。
 - Javtiful 不再作为片库或搜索兜底，只保留为现有播放线路解析来源。
+- 加入 JavDB 公共封面域名白名单，修复客户端搜索结果和片库列表封面空白；升级列表缓存版本，避免旧部署留下的空搜索快照影响带排序的番号搜索。
 
 ### 2026-11-19
 
