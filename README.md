@@ -202,7 +202,6 @@ npx wrangler deploy --config=wrangler.worker.jsonc --dry-run
 | `EMBY_GUEST_TOKEN` | `bbjavdb-guest` | 访客播放会话使用的本地令牌 |
 | `JAVDB_SHARED_USERNAME` | 空 | 可选：服务端自动登录 JavDB 的共享账号；配置后 Emby 访客也能访问详情/搜索 |
 | `JAVDB_SHARED_PASSWORD` | 空 | 与共享账号配套的密码，只放服务端环境变量，不要写进前端或仓库 |
-| `JAVTIFUL_CATALOG_FALLBACK` | `false` | JavDB 匿名目录返回 `UpgradeRequired` 或不可用时，是否用公开 Javtiful 目录填充片库；Worker/Pages 配置已开启 |
 | `ITEM_DETAIL_RESOLVE_BUDGET_MS` | `8000` | 详情请求内等待播放源解析的毫秒数；当前部署设为 `2000`，超时后先返回资源详情并后台继续解析 |
 | `PLAYBACK_INFO_RESOLVE_BUDGET_MS` | `8000` | 点击播放时等待线路解析的毫秒数，与详情首屏预算分开控制 |
 | `EXTRA_MEDIA_HOSTS` | 空 | 额外允许代理的媒体域名，多个域名用英文逗号分隔 |
@@ -210,7 +209,7 @@ npx wrangler deploy --config=wrangler.worker.jsonc --dry-run
 | `MEMOJAV_MEDIA_HOSTS` | `video10.memojav.net,*.memojav.net` | MemoJav 短链允许 302 跳转的媒体域名，多个域名用英文逗号分隔 |
 | `MEMOJAV_CACHE_TTL` | `600` | MemoJav 番号解析结果的缓存秒数 |
 
-当 JavDB 匿名目录接口返回 `UpgradeRequired` 或不可用时，Javtiful 公开目录只兜底“有码”“无码”和全局可播放搜索；最多读取 3 个上游列表页。它不会把未知作品误标成“中文字幕”或 FC2。详情元数据从 Javtiful 公开详情页读取，播放线路仍由现有解析链独立解析。
+片库分类和搜索只使用 JavDB 返回的数据；Javtiful 不会填充 JavDB 目录为空时的列表或搜索结果。Javtiful 的播放线路解析仍保留在播放解析链中。
 
 本地 Wrangler 开发可以从示例文件开始：
 
@@ -352,13 +351,16 @@ npx wrangler pages functions build --outdir=.wrangler/pages-functions-build
 
 ## 最近更新
 
+### 2026-12-23
+
+- JavDB App API 改用当前 `X-JD v2` 签名：首次遇到旧签名 `UpgradeRequired` 时，服务端自动登记匿名设备，设备凭据只保存在服务端 D1/内存中，不需要真实 JavDB 账号。
+- JavDB API 搜索和详情仍要求 JWT 时，搜索改用 JavDB 公开网页，详情改用公开影片页补齐番号、封面、上映日期、演员、标签和预览艺术图；播放线路继续走现有解析链。
+- Javtiful 不再作为片库或搜索兜底，只保留为现有播放线路解析来源。
+
 ### 2026-11-19
 
 - 本部署显式设置 `EMBY_REAL_JAVDB_LOGIN=false`，继续使用“本地信任登录”：不要求真实
-  JavDB 账号。由于上游详情/搜索接口要求登录，这个模式下可能缺少部分上游详情数据；
-  其他部署想要求真实 JavDB 账号时，显式设置 `EMBY_REAL_JAVDB_LOGIN=true` 即可。
-- 上游详情/搜索接口要求登录后，详情请求遇到登录态错误会先复用进程内缓存的影片
-  数据；没有缓存时，错误不再误报成 `502`，而是返回 `401`，让客户端重新登录。
+  JavDB 账号。其他部署想要求真实 JavDB 账号时，显式设置 `EMBY_REAL_JAVDB_LOGIN=true` 即可。
 - 修正旧播放记录迁移回归测试里的固定时间戳：删除墓碑只保留 30 天，改用相对时间
   避免测试随日历过期。
 

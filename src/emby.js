@@ -611,6 +611,26 @@ export function createJavdbSignature(timestamp = Math.floor(Date.now() / 1000)) 
   return `${value}.${SIGNATURE_KEY}.${md5(value + SIGNATURE_SECRET)}`;
 }
 
+export function createJavdbXjdSignatureForTests(...args) {
+  return javdbXjdSignature(...args);
+}
+
+export function javdbRequestForTests(path, env, fetchImpl, options = {}) {
+  return javdbRequest(path, env, fetchImpl, options);
+}
+
+export function getMovieForTests(id, env, fetchImpl, token = "") {
+  return getMovieCached(id, env, fetchImpl, token);
+}
+
+export function parseJavdbPublicSearchPageForTests(html, page = 1) {
+  return parseJavdbPublicSearchPage(html, page);
+}
+
+export function parseJavdbPublicMovieDetailForTests(html, fallbackId = "") {
+  return parseJavdbPublicMovieDetail(html, fallbackId);
+}
+
 function jsonResponse(value, status = 200, extraHeaders = {}) {
   // 客户端（Gson/Jackson 等）按对象解析响应体，空 body 会直接抛
   // “Expected start of the object '{', but had 'EOF'”。这里兜底保证
@@ -638,6 +658,269 @@ function errorResponse(status, message) {
 
 function apiOrigin(env) {
   return String(env.JAVDB_API_ORIGIN || DEFAULT_API_ORIGIN).replace(/\/$/, "");
+}
+
+const JAVDB_APP_KEY_ID = "zgderkluz0";
+const JAVDB_APP_KEY = "e1184d85e8e82e466ecc6d6932462eeae0ef6856f15288222234d107b1f812b6";
+const JAVDB_APP_VERSION = "1.9.44";
+const JAVDB_APP_VERSION_NUMBER = "10944";
+const JAVDB_APP_USER_AGENT = "Dart/3.14 (dart:io)";
+
+function bytesToHex(bytes) {
+  return [...new Uint8Array(bytes)]
+    .map((byte) => byte.toString(16).padStart(2, "0"))
+    .join("");
+}
+
+function randomHex(byteLength) {
+  const bytes = new Uint8Array(byteLength);
+  crypto.getRandomValues(bytes);
+  return bytesToHex(bytes);
+}
+
+async function javdbXjdSignature(
+  id,
+  secret,
+  method,
+  path,
+  query,
+  body,
+  timestamp,
+  nonce,
+) {
+  const encoder = new TextEncoder();
+  const bodyDigest = await crypto.subtle.digest("SHA-256", encoder.encode(body));
+  const message = [
+    "JD2",
+    method,
+    path,
+    query,
+    bytesToHex(bodyDigest),
+    String(timestamp),
+    nonce,
+    id,
+  ].join("\n");
+  const key = await crypto.subtle.importKey(
+    "raw",
+    encoder.encode(secret),
+    { name: "HMAC", hash: "SHA-256" },
+    false,
+    ["sign"],
+  );
+  return bytesToHex(await crypto.subtle.sign("HMAC", key, encoder.encode(message)));
+}
+
+function javdbRequestBody(body) {
+  if (body instanceof URLSearchParams) return body.toString();
+  if (body instanceof FormData) {
+    const form = new URLSearchParams();
+    for (const [key, value] of body.entries()) {
+      if (typeof value === "string") form.append(key, value);
+    }
+    return form.toString();
+  }
+  if (typeof body === "string") return body;
+  if (body === undefined || body === null) return "";
+  if (body instanceof ArrayBuffer || ArrayBuffer.isView(body)) {
+    return new TextDecoder().decode(body);
+  }
+  return String(body);
+}
+
+function javdbApiError(payload, status) {
+  const error = new Error(
+    payload?.message || payload?.error || `JavDB API HTTP ${status}`,
+  );
+  error.action = String(payload?.action || "");
+  error.status = Number(status) || 0;
+  return error;
+}
+
+function validJavdbDeviceCredentials(value) {
+  return Boolean(
+    value &&
+    typeof value.device_id === "string" && value.device_id &&
+    typeof value.device_secret === "string" && value.device_secret,
+  );
+}
+
+async function loadJavdbAuthState(env) {
+  const origin = apiOrigin(env);
+  const cached = JAVDB_AUTH_STATES.get(origin);
+  if (cached) return cached;
+  const inflight = JAVDB_AUTH_STATE_INFLIGHT.get(origin);
+  if (inflight) return inflight;
+
+  const pending = (async () => {
+    let saved;
+    const db = playbackDb(env);
+    if (db) {
+      try {
+        saved = await durableDbRead(db, JAVDB_DEVICE_NAMESPACE, origin);
+      } catch {
+        saved = undefined;
+      }
+    }
+    const state = {
+      mode: validJavdbDeviceCredentials(saved) ? "xjd" : "legacy",
+      credentials: validJavdbDeviceCredentials(saved) ? {
+        device_id: saved.device_id,
+        device_secret: saved.device_secret,
+      } : null,
+      deviceUuid: String(saved?.device_uuid || "") || crypto.randomUUID(),
+    };
+    JAVDB_AUTH_STATES.set(origin, state);
+    return state;
+  })().finally(() => {
+    JAVDB_AUTH_STATE_INFLIGHT.delete(origin);
+  });
+  JAVDB_AUTH_STATE_INFLIGHT.set(origin, pending);
+  return pending;
+}
+
+async function persistJavdbAuthState(env, state) {
+  const db = playbackDb(env);
+  if (!db || !validJavdbDeviceCredentials(state?.credentials)) return;
+  try {
+    await durableDbWrite(db, JAVDB_DEVICE_NAMESPACE, apiOrigin(env), {
+      ...state.credentials,
+      device_uuid: state.deviceUuid,
+    });
+  } catch {
+    // Keep the in-isolate credentials usable if D1 is absent or temporarily unavailable.
+  }
+}
+
+async function registerJavdbAnonymousDevice(env, fetchImpl, state, deadline = 0) {
+  const origin = apiOrigin(env);
+  const inflight = JAVDB_DEVICE_REGISTRATIONS.get(origin);
+  if (inflight) return inflight;
+
+  const pending = (async () => {
+    const url = new URL(`${origin}/v2/devices`);
+    const timestamp = Math.floor(Date.now() / 1000);
+    const nonce = randomHex(16);
+    const signature = await javdbXjdSignature(
+      JAVDB_APP_KEY_ID,
+      JAVDB_APP_KEY,
+      "POST",
+      url.pathname,
+      "",
+      "",
+      timestamp,
+      nonce,
+    );
+    const response = await fetchWithRetry(
+      fetchImpl,
+      url.toString(),
+      {
+        method: "POST",
+        headers: {
+          accept: "application/json",
+          "accept-language": "en",
+          "content-type": "application/x-www-form-urlencoded",
+          "user-agent": JAVDB_APP_USER_AGENT,
+          "x-jd-key": JAVDB_APP_KEY_ID,
+          "x-jd-ts": String(timestamp),
+          "x-jd-nonce": nonce,
+          "x-jd-sign": signature,
+        },
+        body: "",
+        redirect: "follow",
+      },
+      FETCH_TIMEOUT_MS,
+      deadline,
+    );
+    const payload = await response.json().catch(() => ({}));
+    if (!response.ok || payload.success !== 1) {
+      throw javdbApiError(payload, response.status);
+    }
+    const credentials = payload.data || payload;
+    if (!validJavdbDeviceCredentials(credentials)) {
+      throw new Error("JavDB anonymous device registration returned incomplete credentials");
+    }
+    state.mode = "xjd";
+    state.credentials = {
+      device_id: credentials.device_id,
+      device_secret: credentials.device_secret,
+    };
+    JAVDB_AUTH_STATES.set(origin, state);
+    await persistJavdbAuthState(env, state);
+    return state;
+  })().finally(() => {
+    JAVDB_DEVICE_REGISTRATIONS.delete(origin);
+  });
+  JAVDB_DEVICE_REGISTRATIONS.set(origin, pending);
+  return pending;
+}
+
+function javdbPublicRequestParams(deviceUuid) {
+  return {
+    app_channel: "official",
+    app_version: JAVDB_APP_VERSION,
+    app_version_number: JAVDB_APP_VERSION_NUMBER,
+    platform: "android",
+    system_version: "13",
+    device_model: "Pixel 6",
+    device_name: "Pixel",
+    device_uuid: deviceUuid,
+  };
+}
+
+async function javdbXjdHeaders(state, method, url, body, token = "") {
+  const timestamp = Math.floor(Date.now() / 1000);
+  const nonce = randomHex(16);
+  const query = url.search.startsWith("?") ? url.search.slice(1) : url.search;
+  const credentials = state.credentials;
+  const signature = await javdbXjdSignature(
+    credentials.device_id,
+    credentials.device_secret,
+    method,
+    url.pathname,
+    query,
+    body,
+    timestamp,
+    nonce,
+  );
+  const headers = new Headers({
+    accept: "application/json",
+    "accept-language": "en",
+    "user-agent": JAVDB_APP_USER_AGENT,
+    "x-jd-device": credentials.device_id,
+    "x-jd-ts": String(timestamp),
+    "x-jd-nonce": nonce,
+    "x-jd-sign": signature,
+  });
+  if (token) headers.set("authorization", `Bearer ${token}`);
+  return headers;
+}
+
+async function requestJavdbApi(url, method, body, headers, fetchImpl, deadline) {
+  const response = await fetchWithRetry(
+    fetchImpl,
+    url.toString(),
+    {
+      method,
+      headers,
+      ...(method === "GET" || method === "HEAD" ? {} : { body }),
+      redirect: "follow",
+    },
+    FETCH_TIMEOUT_MS,
+    deadline,
+  );
+  const payload = await response.json().catch(() => ({}));
+  if (!response.ok) throw javdbApiError(payload, response.status);
+  if (payload.success !== undefined && payload.success !== 1) {
+    throw javdbApiError(payload, response.status);
+  }
+  return payload.data === undefined ? payload : payload.data;
+}
+
+function isJavdbLegacySignatureError(error) {
+  return error?.action === "UpgradeRequired" ||
+    /請更新\s*App|请更新\s*App|更新 App 到最新版本/i.test(
+      String(error instanceof Error ? error.message : error || ""),
+    );
 }
 
 function upstreamOrigin(env) {
@@ -8293,13 +8576,8 @@ const SELF_HOSTED_SUPPLEMENT_WAIT_MS = 3500;
 const RESOLVER_SOURCE_TARGET_COUNT = 4;
 const SELF_HOSTED_PAGE_TIMEOUT_MS = 9000;
 const SELF_HOSTED_PAGE_USER_AGENT = "Mozilla/5.0";
+const JAVDB_PUBLIC_ORIGIN = "https://javdb.com";
 const JAVTIFUL_ORIGIN = "https://javtiful.com";
-// JavDB 的匿名目录接口在上游升级后会返回 UpgradeRequired，导致 Emby
-// 客户端成功登录但片库是 0 部。保留 JavDB 为主源，目录为空时用公开的
-// Javtiful 列表兜底；详情/播放仍走现有番号解析链，不改变播放记录与 302。
-const JAVTIFUL_CATALOG_FALLBACK_DEFAULT = false;
-const JAVTIFUL_CATALOG_MAX_PAGES = 3;
-const JAVTIFUL_CATALOG_TIMEOUT_MS = 12000;
 const GETAV_ORIGIN = GETAV_MEDIA_ORIGIN;
 const JINA_READER_ORIGIN = "https://r.jina.ai";
 const SELF_HOSTED_VARIANT_LIMIT = 8;
@@ -8734,8 +9012,11 @@ const LIST_CACHE = createTtlCache(LIST_CACHE_TTL_MS, MAX_LIST_CACHE_ENTRIES);
 const LIST_WINDOW_CACHE = createTtlCache(LIST_WINDOW_TTL_MS, MAX_LIST_WINDOW_ENTRIES);
 const API_TOKEN_CACHE = createTtlCache(60 * 1000, 500);
 const SHARED_API_TOKEN_CACHE = createTtlCache(10 * 60 * 1000, 1);
-// 上游匿名详情被切成 JWT 后，刚从列表点进来的条目只剩 Emby 的内部 Id。
-// 这里记住“内部 Id → 真实番号”，让匿名 Javtiful 兜底能用真实番号搜索。
+const JAVDB_DEVICE_NAMESPACE = "javdb-anonymous-device-v1";
+const JAVDB_AUTH_STATES = new Map();
+const JAVDB_AUTH_STATE_INFLIGHT = new Map();
+const JAVDB_DEVICE_REGISTRATIONS = new Map();
+// 详情接口要求 JWT 时，刚从列表点进来的条目仍需要从公开页面解析真实番号。
 const MOVIE_ID_TO_NUMBER_CACHE = createTtlCache(MOVIE_CACHE_TTL_MS, 5000);
 const MEDIA_SEGMENT_BODY_CACHE = createTtlCache(
   MEDIA_SEGMENT_CACHE_MAX_AGE_SECONDS * 1000,
@@ -8954,7 +9235,9 @@ async function fetchPagesInParallel(options) {
     enough,
     fetchPage,
     collect,
+    isPageExhausted,
     concurrency = SOURCE_PAGE_CONCURRENCY,
+    initialConcurrency = concurrency,
     deadline = 0,
   } = options;
 
@@ -8968,7 +9251,10 @@ async function fetchPagesInParallel(options) {
       return false;
     }
     const batch = [];
-    for (let page = sourcePage; page < sourcePage + concurrency && page <= maxPages; page += 1) {
+    const batchConcurrency = sourcePage === 1
+      ? Math.max(1, Math.min(concurrency, Number(initialConcurrency) || concurrency))
+      : concurrency;
+    for (let page = sourcePage; page < sourcePage + batchConcurrency && page <= maxPages; page += 1) {
       batch.push(page);
     }
     const results = await Promise.all(batch.map(async (page) => {
@@ -8990,7 +9276,10 @@ async function fetchPagesInParallel(options) {
       if (movies.length) {
         collect(movies);
       }
-      if (movies.length < pageSize) {
+      const pageIsExhausted = typeof isPageExhausted === "function"
+        ? isPageExhausted(movies, result.page)
+        : movies.length < pageSize;
+      if (pageIsExhausted) {
         // 这一页不满一页，说明已经翻到结果末尾。
         return true;
       }
@@ -9000,39 +9289,82 @@ async function fetchPagesInParallel(options) {
   return false;
 }
 async function javdbRequest(path, env, fetchImpl, options = {}) {
-  const url = new URL(`${apiOrigin(env)}${path}`);
-  if (options.query) {
-    Object.entries(options.query).forEach(([key, value]) => {
-      if (value !== undefined && value !== null && value !== "") {
-        url.searchParams.set(key, String(value));
+  const method = String(options.method || "GET").toUpperCase();
+  const body = javdbRequestBody(options.body);
+  const origin = apiOrigin(env);
+  const state = await loadJavdbAuthState(env);
+
+  const makeUrl = (modern) => {
+    const url = new URL(`${origin}${path}`);
+    if (modern) {
+      for (const [key, value] of Object.entries(javdbPublicRequestParams(state.deviceUuid))) {
+        url.searchParams.set(key, value);
       }
-    });
+    }
+    if (options.query) {
+      Object.entries(options.query).forEach(([key, value]) => {
+        if (value !== undefined && value !== null && value !== "") {
+          url.searchParams.set(key, String(value));
+        }
+      });
+    }
+    if (modern) url.searchParams.sort();
+    return url;
+  };
+
+  const perform = async (modern) => {
+    const url = makeUrl(modern);
+    const requestBody = modern ? body : options.body;
+    let headers;
+    if (modern) {
+      headers = await javdbXjdHeaders(state, method, url, body, options.token || "");
+    } else {
+      headers = new Headers(options.headers);
+      headers.set("accept", "application/json");
+      headers.set("user-agent", "Mozilla/5.0");
+      headers.set("jdsignature", createJavdbSignature());
+      if (options.token) headers.set("authorization", options.token);
+    }
+    if (modern && method !== "GET" && method !== "HEAD") {
+      headers.set("content-type", "application/x-www-form-urlencoded");
+    }
+    return requestJavdbApi(url, method, requestBody, headers, fetchImpl, options.deadline);
+  };
+
+  if (state.mode === "xjd") {
+    try {
+      return await perform(true);
+    } catch (error) {
+      if (error?.action !== "DeviceExpired") throw error;
+      state.mode = "legacy";
+      state.credentials = null;
+      const refreshed = await registerJavdbAnonymousDevice(
+        env,
+        fetchImpl,
+        state,
+        options.deadline,
+      );
+      return perform(Boolean(refreshed.credentials));
+    }
   }
 
-  const headers = new Headers(options.headers);
-  headers.set("accept", "application/json");
-  headers.set("user-agent", "Mozilla/5.0");
-  headers.set("jdsignature", createJavdbSignature());
-  if (options.token) {
-    headers.set("authorization", options.token);
+  try {
+    return await perform(false);
+  } catch (error) {
+    if (!isJavdbLegacySignatureError(error)) throw error;
+    let registered;
+    try {
+      registered = await registerJavdbAnonymousDevice(
+        env,
+        fetchImpl,
+        state,
+        options.deadline,
+      );
+    } catch {
+      throw error;
+    }
+    return perform(Boolean(registered.credentials));
   }
-
-  const response = await fetchWithRetry(fetchImpl, url.toString(), {
-    method: options.method || "GET",
-    headers,
-    body: options.body,
-    redirect: "follow",
-  }, FETCH_TIMEOUT_MS, options.deadline);
-
-  const payload = await response.json().catch(() => ({}));
-  if (!response.ok) {
-    throw new Error(payload.message || payload.error || `JavDB API HTTP ${response.status}`);
-  }
-  if (payload.success !== undefined && payload.success !== 1) {
-    throw new Error(payload.message || "JavDB API request failed");
-  }
-
-  return payload.data === undefined ? payload : payload.data;
 }
 
 async function upstreamJson(path, env, fetchImpl) {
@@ -9259,6 +9591,10 @@ function moviesFromPayload(payload) {
 }
 
 function isJavdbAuthRequiredError(error) {
+  if (["JWTVerificationError", "LoginRequired", "Unauthorized", "TokenInvalid", "TokenExpired"]
+    .includes(String(error?.action || ""))) {
+    return true;
+  }
   return /請登錄帳號|请登录账号|請登錄|请登录|JWTVerificationError|UpgradeRequired|請更新\s*App|请更新\s*App|更新 App 到最新版本/i
     .test(String(error instanceof Error ? error.message : error || ""));
 }
@@ -9294,6 +9630,145 @@ function upstreamSearchQuery(searchTerm, exactCode) {
     return term;
   }
   return [...term].length <= 2 ? `${term}*` : term;
+}
+
+function decodeJavdbHtmlEntities(value) {
+  return String(value || "")
+    .replace(/&#x([\da-f]{1,6});?/gi, (_match, code) => {
+      try { return String.fromCodePoint(Number.parseInt(code, 16)); } catch { return ""; }
+    })
+    .replace(/&#(\d{1,7});?/g, (_match, code) => {
+      try { return String.fromCodePoint(Number.parseInt(code, 10)); } catch { return ""; }
+    })
+    .replace(/&nbsp;/gi, " ")
+    .replace(/&quot;/gi, '"')
+    .replace(/&#39;|&apos;/gi, "'")
+    .replace(/&lt;/gi, "<")
+    .replace(/&gt;/gi, ">")
+    .replace(/&amp;/gi, "&");
+}
+
+function javdbHtmlText(value) {
+  return decodeJavdbHtmlEntities(
+    String(value || "")
+      .replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, " ")
+      .replace(/<style\b[^>]*>[\s\S]*?<\/style>/gi, " ")
+      .replace(/<br\s*\/?\s*>/gi, " ")
+      .replace(/<[^>]+>/g, " "),
+  ).replace(/\s+/g, " ").trim();
+}
+
+function javdbHtmlAttribute(attributes, name) {
+  const escapedName = String(name).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const match = new RegExp(
+    `(?:^|\\s)${escapedName}\\s*=\\s*(?:"([^"]*)"|'([^']*)'|([^\\s>]+))`,
+    "i",
+  ).exec(String(attributes || ""));
+  return decodeJavdbHtmlEntities(match?.[1] ?? match?.[2] ?? match?.[3] ?? "");
+}
+
+function javdbHtmlElements(html, tagName, className) {
+  const found = [];
+  const pattern = new RegExp(
+    `<${tagName}\\b([^>]*)>([\\s\\S]*?)<\\/${tagName}>`,
+    "gi",
+  );
+  for (const match of String(html || "").matchAll(pattern)) {
+    const classes = javdbHtmlAttribute(match[1], "class").split(/\s+/);
+    if (classes.includes(className)) {
+      found.push({ attributes: match[1], html: match[2] });
+    }
+  }
+  return found;
+}
+
+function javdbHtmlAnchorTexts(html) {
+  const values = [];
+  for (const match of String(html || "").matchAll(/<a\b([^>]*)>([\s\S]*?)<\/a>/gi)) {
+    const value = javdbHtmlText(match[2]);
+    if (value) values.push(value);
+  }
+  return [...new Set(values)];
+}
+
+function parseJavdbPublicSearchPage(html, currentPage = 1) {
+  const movies = [];
+  const seen = new Set();
+  for (const match of String(html || "").matchAll(/<a\b([^>]*)>([\s\S]*?)<\/a>/gi)) {
+    const attrs = match[1] || "";
+    const classes = javdbHtmlAttribute(attrs, "class").split(/\s+/);
+    if (!classes.includes("box")) continue;
+    const href = javdbHtmlAttribute(attrs, "href");
+    let url;
+    try {
+      url = new URL(href, JAVDB_PUBLIC_ORIGIN);
+    } catch {
+      continue;
+    }
+    if (url.hostname !== new URL(JAVDB_PUBLIC_ORIGIN).hostname) continue;
+    const id = url.pathname.match(/^\/v\/([^/]+)\/?$/i)?.[1] || "";
+    if (!id || seen.has(id)) continue;
+
+    const card = match[2] || "";
+    const titleMarkup = javdbHtmlElements(card, "div", "video-title")[0]?.html || "";
+    const title = javdbHtmlText(titleMarkup) || javdbHtmlAttribute(attrs, "title");
+    const number = movieNumberFromText(title);
+    const imageAttrs = card.match(/<img\b([^>]*)>/i)?.[1] || "";
+    const cover = absoluteHttpUrl(
+      javdbHtmlAttribute(imageAttrs, "src") || javdbHtmlAttribute(imageAttrs, "data-src"),
+      JAVDB_PUBLIC_ORIGIN,
+    );
+    const releaseText = javdbHtmlText(
+      javdbHtmlElements(card, "div", "meta")[0]?.html || "",
+    );
+    const releaseDate = releaseText.match(/\b\d{4}-\d{2}-\d{2}\b/)?.[0] || "";
+    const tagMarkup = javdbHtmlElements(card, "div", "tags")[0]?.html || "";
+    const tags = javdbHtmlElements(tagMarkup, "span", "tag")
+      .map((entry) => javdbHtmlText(entry.html))
+      .filter(Boolean);
+    const cardText = javdbHtmlText(card);
+    movies.push({
+      id,
+      number,
+      title,
+      origin_title: title,
+      cover_url: cover,
+      release_date: releaseDate,
+      tags,
+      actors: [],
+      can_play: /\btag-can-play\b|可播放|playable/i.test(attrs + card),
+      has_cnsub: /中文字幕|中文字幕|中文字幕/i.test(cardText),
+    });
+    seen.add(id);
+  }
+
+  const hasNextPage = [...String(html || "").matchAll(/href=["']([^"']+)["']/gi)]
+    .some((match) => {
+      const href = decodeJavdbHtmlEntities(match[1]).replace(/&amp;/g, "&");
+      try {
+        const url = new URL(href, JAVDB_PUBLIC_ORIGIN);
+        return Number(url.searchParams.get("page") || 0) > currentPage;
+      } catch {
+        return false;
+      }
+    });
+  return { movies, hasNextPage };
+}
+
+async function fetchJavdbPublicSearchPage(searchTerm, page, fetchImpl, deadline = 0) {
+  const url = new URL(page > 1 ? "/" : "/search", JAVDB_PUBLIC_ORIGIN);
+  url.searchParams.set("q", String(searchTerm || "").trim());
+  if (page > 1) url.searchParams.set("page", String(page));
+  const remaining = deadline > 0 ? deadline - Date.now() : SELF_HOSTED_PAGE_TIMEOUT_MS;
+  if (remaining <= 0) throw new Error("JavDB public search deadline reached");
+  const html = await fetchSelfHostedPageText(
+    fetchImpl,
+    url,
+    { accept: "text/html", "user-agent": SELF_HOSTED_PAGE_USER_AGENT },
+    Math.min(SELF_HOSTED_PAGE_TIMEOUT_MS, remaining),
+    { maxAttempts: 1 },
+  );
+  return parseJavdbPublicSearchPage(html, page);
 }
 
 function movieMatchesExactSearch(movie, code) {
@@ -9342,26 +9817,45 @@ async function collectSearchRoundMovies(options) {
 
   // 单字关键词要补 "*" 上游才返回结果（见 upstreamSearchQuery 注释）。
   const upstreamQuery = upstreamSearchQuery(searchTerm, exactCode);
+  const publicPageHasMore = new Map();
 
   return fetchPagesInParallel({
     maxPages: SEARCH_MAX_SOURCE_PAGES,
     pageSize: SEARCH_SOURCE_PAGE_SIZE,
-    needAll: needsFullCatalog,
+    needAll: needsFullCatalog && !exactCode,
+    initialConcurrency: 1,
     deadline,
     enough: () => exactCode
       ? movies.some((movie) => movieMatchesExactSearch(movie, exactCode))
       : movies.length >= requiredCount,
-    fetchPage: (page) => javdbRequest("/v2/search", env, fetchImpl, {
-      query: {
-        q: upstreamQuery,
-        page,
-        type: "movie",
-        movie_filter_by: filterBy,
-        limit: SEARCH_SOURCE_PAGE_SIZE,
-      },
-      token: upstreamToken,
-      deadline,
-    }).then(moviesFromPayload),
+    fetchPage: async (page) => {
+      try {
+        return moviesFromPayload(await javdbRequest("/v2/search", env, fetchImpl, {
+          query: {
+            q: upstreamQuery,
+            page,
+            type: "movie",
+            movie_filter_by: filterBy,
+            limit: SEARCH_SOURCE_PAGE_SIZE,
+          },
+          token: upstreamToken,
+          deadline,
+        }));
+      } catch (error) {
+        if (!isJavdbAuthRequiredError(error)) throw error;
+        const fallback = await fetchJavdbPublicSearchPage(
+          searchTerm,
+          page,
+          fetchImpl,
+          deadline,
+        );
+        publicPageHasMore.set(page, fallback.hasNextPage);
+        return fallback.movies;
+      }
+    },
+    isPageExhausted: (pageMovies, page) => publicPageHasMore.has(page)
+      ? !publicPageHasMore.get(page)
+      : pageMovies.length < SEARCH_SOURCE_PAGE_SIZE,
     collect: (pageMovies) => {
       for (const movie of pageMovies) {
         if (!acceptMovie(movie) && !movieMatchesExactSearch(movie, exactCode)) {
@@ -10246,9 +10740,106 @@ async function findMovieByExactSearch(
   return null;
 }
 
-// 上游已经把匿名 /v4 详情和精确搜索都切到 JWT。Javtiful 的公开详情页仍能
-// 提供番号元数据；播放源由 resolveVideo 单独处理，不能让详情请求同步等待线路探测。
-async function fallbackJavtifulMovie(id, env, fetchImpl) {
+function parseJavdbPublicMovieDetail(html, fallbackId = "") {
+  const canonical = String(html || "").match(
+    /<link\b[^>]*rel=["']canonical["'][^>]*href=["']([^"']+)["']/i,
+  )?.[1] || "";
+  let id = String(fallbackId || "").trim();
+  try {
+    id = new URL(decodeJavdbHtmlEntities(canonical), JAVDB_PUBLIC_ORIGIN)
+      .pathname.match(/^\/v\/([^/]+)\/?$/i)?.[1] || id;
+  } catch {
+    // Keep the requested item id when canonical metadata is missing or malformed.
+  }
+
+  const title = javdbHtmlText(
+    javdbHtmlElements(html, "strong", "current-title")[0]?.html ||
+    String(html || "").match(/<title\b[^>]*>([\s\S]*?)<\/title>/i)?.[1] || "",
+  ).replace(/\s*\|\s*JavDB.*$/i, "").trim();
+  const coverAttrs = String(html || "").match(
+    /<img\b([^>]*\bclass=["'][^"']*\bvideo-cover\b[^"']*["'][^>]*)>/i,
+  )?.[1] || "";
+  const cover = absoluteHttpUrl(
+    javdbHtmlAttribute(coverAttrs, "src"),
+    JAVDB_PUBLIC_ORIGIN,
+  );
+
+  const movie = {
+    id,
+    title,
+    origin_title: title,
+    cover_url: cover,
+    release_date: "",
+    duration: 0,
+    actors: [],
+    tags: [],
+    preview_images: [],
+    can_play: /class=["'][^"']*\bplay-button\b/i.test(String(html || "")),
+    has_cnsub: /中文字幕|中文字幕|中字/i.test(javdbHtmlText(html)),
+  };
+  movie.number = decodeJavdbHtmlEntities(
+    String(html || "").match(/data-clipboard-text=["']([^"']+)["']/i)?.[1] || "",
+  );
+
+  const panelBlocks = javdbHtmlElements(html, "div", "panel-block");
+  for (const entry of panelBlocks) {
+    const block = entry.html;
+    const label = javdbHtmlText(
+      block.match(/<strong\b[^>]*>([\s\S]*?)<\/strong>/i)?.[1] || "",
+    );
+    const valueMarkup = javdbHtmlElements(block, "span", "value")[0]?.html || block;
+    const value = javdbHtmlText(valueMarkup);
+    const links = javdbHtmlAnchorTexts(valueMarkup);
+    if (/番號|番号|品番/i.test(label)) {
+      const clipboardNumber = block.match(/data-clipboard-text=["']([^"']+)["']/i)?.[1] || "";
+      movie.number = decodeJavdbHtmlEntities(clipboardNumber) ||
+        movieNumberFromText(value);
+    } else if (/日期|發行日期|上映/i.test(label)) {
+      movie.release_date = value.match(/\b\d{4}-\d{2}-\d{2}\b/)?.[0] || "";
+    } else if (/時長|时长|片長|片长/i.test(label)) {
+      const duration = value.match(/\b(\d{1,3})\s*(?:分鐘|分钟|分|min)/i) ||
+        value.match(/^\s*(\d{1,3})\s*$/);
+      movie.duration = Number(duration?.[1]) || 0;
+    } else if (/導演|导演/i.test(label)) {
+      movie.director_name = links[0] || value;
+    } else if (/片商|製作商|制作商/i.test(label)) {
+      movie.maker_name = links[0] || value;
+    } else if (/系列/i.test(label)) {
+      movie.series_name = links[0] || value;
+    } else if (/類別|类别/i.test(label)) {
+      movie.tags.push(...links);
+    } else if (/演員|演员/i.test(label)) {
+      movie.actors.push(...links.map((name) => ({ name })));
+    }
+  }
+  movie.number = movie.number || movieNumberFromText(title);
+  movie.tags = [...new Set(movie.tags.filter(Boolean))];
+  movie.actors = [...new Map(
+    movie.actors.filter((actor) => actor.name).map((actor) => [actor.name, actor]),
+  ).values()];
+
+  for (const anchor of String(html || "").matchAll(/<a\b([^>]*)>/gi)) {
+    const href = javdbHtmlAttribute(anchor[1], "href");
+    let imageUrl;
+    try {
+      imageUrl = new URL(href, JAVDB_PUBLIC_ORIGIN);
+    } catch {
+      continue;
+    }
+    if (imageUrl.hostname !== "c0.jdbstatic.com" || !/\/samples\//i.test(imageUrl.pathname)) {
+      continue;
+    }
+    movie.preview_images.push({ large_url: imageUrl.toString() });
+  }
+  movie.preview_images = [...new Map(
+    movie.preview_images.map((image) => [image.large_url, image]),
+  ).values()];
+  if (!movie.id || !movie.title) return null;
+  return movie;
+}
+
+// JavDB 网页详情可匿名读取；播放线路仍由独立解析链解析，避免用其它目录替代 JavDB。
+async function fallbackJavdbMovie(id, env, fetchImpl, deadline = 0) {
   const cachedNumber = MOVIE_ID_TO_NUMBER_CACHE.read(String(id || ""));
   let edgeNumber;
   if (!cachedNumber) {
@@ -10261,46 +10852,35 @@ async function fallbackJavtifulMovie(id, env, fetchImpl) {
   const code = exactSearchCode(id) ||
     (knownNumber ? movieNumberFromText(knownNumber) : "") ||
     normalizedCodeToken(id);
-  if (!code || !selfHostedSearchCode(code)) return null;
-  const pageHeaders = { accept: "text/html", "user-agent": "Mozilla/5.0" };
-  const searchUrl = new URL("/zh/search", JAVTIFUL_ORIGIN);
-  searchUrl.searchParams.set("q", code);
-  const searchHtml = await fetchSelfHostedPageText(fetchImpl, searchUrl, pageHeaders);
-  const detailUrl = parseJavtifulSearchResult(searchHtml, code);
-  if (!detailUrl) return null;
-  const html = await fetchSelfHostedPageText(fetchImpl, detailUrl, pageHeaders);
-  const ld = [...String(html || "").matchAll(
-    /<script\b[^>]*type\s*=\s*["']application\/ld\+json["'][^>]*>([\s\S]*?)<\/script>/gi,
-  )].map((match) => {
-    try {
-      return JSON.parse(match[1].trim());
-    } catch {
-      return null;
+  const rawId = String(id || "").trim();
+  // JavDB public ids are mixed-case slugs such as DR50v3; uppercase番号 must
+  // still go through the public search page instead of being treated as an id.
+  const looksLikePublicId = /^[A-Za-z0-9]{4,16}$/.test(rawId) &&
+    /[A-Za-z]/.test(rawId) &&
+    rawId !== rawId.toUpperCase();
+  let detailUrl = looksLikePublicId
+    ? new URL(`/v/${encodeURIComponent(rawId)}`, JAVDB_PUBLIC_ORIGIN)
+    : null;
+  if (!detailUrl && code && selfHostedSearchCode(code)) {
+    const search = await fetchJavdbPublicSearchPage(code, 1, fetchImpl, deadline);
+    const match = search.movies.find((movie) => movieMatchesExactSearch(movie, code));
+    if (match?.id) {
+      detailUrl = new URL(`/v/${encodeURIComponent(match.id)}`, JAVDB_PUBLIC_ORIGIN);
     }
-  }).find((payload) => payload?.["@type"] === "VideoObject");
-  const title = String(ld?.name || "").trim();
-  const number = movieNumberFromText(title) || code;
-  const cover = absoluteHttpUrl(
-    Array.isArray(ld?.thumbnailUrl) ? ld.thumbnailUrl[0] : ld?.thumbnailUrl,
-    JAVTIFUL_ORIGIN,
+  }
+  if (!detailUrl) return null;
+  const remaining = deadline > 0 ? deadline - Date.now() : SELF_HOSTED_PAGE_TIMEOUT_MS;
+  if (remaining <= 0) return null;
+  const html = await fetchSelfHostedPageText(
+    fetchImpl,
+    detailUrl,
+    { accept: "text/html", "user-agent": SELF_HOSTED_PAGE_USER_AGENT },
+    Math.min(SELF_HOSTED_PAGE_TIMEOUT_MS, remaining),
+    { maxAttempts: 1 },
   );
-  const date = String(ld?.uploadDate || "").trim();
-  const movie = {
-    id: number,
-    number,
-    title,
-    origin_title: title,
-    cover_url: cover,
-    release_date: date ? date.slice(0, 10) : "",
-    actors: [],
-    tags: [],
-    can_play: true,
-    has_cnsub: false,
-  };
-  if (!movie.id || !movie.title) return null;
-  // 目录条目已经来自公开可播放列表。这里缓存元数据即可，后续详情响应先
-  // 返回标题/封面，PlaybackInfo 再独立解析并校验可用线路。
-  MOVIE_CACHE.write(movieCacheKey(id, env, ""), movie);
+  const movie = parseJavdbPublicMovieDetail(html, rawId);
+  if (!movie?.id || !movie?.title) return null;
+  MOVIE_CACHE.write(movieCacheKey(rawId, env, ""), movie);
   MOVIE_CACHE.write(movieCacheKey(movie.id, env, ""), movie);
   return movie;
 }
@@ -10333,7 +10913,12 @@ async function getMovie(id, env, fetchImpl, token = "", options = {}) {
       if (cached?.id || cached?.number) {
         return cached;
       }
-      const anonymous = await fallbackJavtifulMovie(id, env, fetchImpl).catch(() => null);
+      const anonymous = await fallbackJavdbMovie(
+        id,
+        env,
+        fetchImpl,
+        deadline,
+      ).catch(() => null);
       if (anonymous?.id || anonymous?.number) {
         return anonymous;
       }
@@ -10595,171 +11180,6 @@ async function getMoviePage(query, env, fetchImpl, token = "", options = {}) {
   });
 }
 
-function javtifulCatalogFallbackEnabled(env = {}) {
-  const value = String(
-    env.JAVTIFUL_CATALOG_FALLBACK ?? JAVTIFUL_CATALOG_FALLBACK_DEFAULT,
-  ).trim().toLowerCase();
-  return !["0", "false", "no", "off"].includes(value);
-}
-
-function javtifulCatalogPath(library) {
-  if (library?.id === CENSORED_LIBRARY_ID) return "/zh/censored";
-  if (library?.id === UNCENSORED_LIBRARY_ID) return "/zh/uncensored";
-  if (library?.id === PLAYABLE_SEARCH_LIBRARY_ID) return "/zh/videos";
-  return "";
-}
-
-function decodeHtmlEntities(value) {
-  return String(value || "")
-    .replace(/&amp;/gi, "&")
-    .replace(/&quot;/gi, '"')
-    .replace(/&#39;|&apos;/gi, "'")
-    .replace(/&lt;/gi, "<")
-    .replace(/&gt;/gi, ">");
-}
-
-function durationMinutesFromText(value) {
-  const parts = String(value || "").trim().split(":").map(Number);
-  if (parts.some((part) => !Number.isFinite(part))) return 0;
-  if (parts.length === 3) {
-    return Math.round((parts[0] * 3600 + parts[1] * 60 + parts[2]) / 60);
-  }
-  if (parts.length === 2) return Math.round(parts[0] + parts[1] / 60);
-  return 0;
-}
-
-// 解析 Javtiful 公开列表的 video-card。该兜底只负责提供条目和封面，
-// 不把列表页里的缩略图当成播放地址；真正播放仍由番号解析和现有媒体源处理。
-function parseJavtifulCatalogMovies(html, library) {
-  const movies = [];
-  const seen = new Set();
-  const articlePattern = /<article\b[^>]*class=["'][^"']*\bvideo-card\b[^"']*["'][^>]*>([\s\S]*?)<\/article>/gi;
-  for (const match of String(html || "").matchAll(articlePattern)) {
-    const card = match[1] || "";
-    const titleMatch = card.match(
-      /class=["'][^"']*video-card__title[^"']*["'][^>]*title=["']([^"']+)["']/i,
-    );
-    const link = [...card.matchAll(/href=["']([^"']+)["']/gi)]
-      .map((item) => decodeHtmlEntities(item[1]))
-      .find((value) => value.includes("/preview") || /\/zh\/video\//i.test(value));
-    if (!titleMatch || !link) continue;
-
-    const title = decodeHtmlEntities(titleMatch[1]).trim();
-    const number = movieNumberFromText(title);
-    if (!number) continue;
-    const id = number;
-    if (seen.has(id)) continue;
-
-    const imageMatch = card.match(
-      /data-front-lazy-src=["']([^"']+)["']|<img[^>]+src=["']([^"']+)["']/i,
-    );
-    const typeMatch = card.match(
-      /class=["'][^"']*video-card__type[^"']*["'][^>]*>([^<]+)/i,
-    );
-    const durationMatch = card.match(
-      /class=["'][^"']*video-card__details[^"']*["'][^>]*>[\s\S]*?<\/strong>\s*([^<]+)/i,
-    );
-    const cover = absoluteHttpUrl(
-      decodeHtmlEntities(imageMatch?.[1] || imageMatch?.[2] || ""),
-      JAVTIFUL_ORIGIN,
-    );
-    const type = decodeHtmlEntities(typeMatch?.[1] || "").trim();
-    const movie = {
-      id,
-      number,
-      title,
-      origin_title: title,
-      cover_url: cover,
-      release_date: "",
-      duration: durationMinutesFromText(durationMatch?.[1] || ""),
-      actors: [],
-      tags: type ? [type] : [],
-      can_play: true,
-      has_cnsub: false,
-      javtiful_url: absoluteHttpUrl(
-        link,
-        JAVTIFUL_ORIGIN,
-      ),
-    };
-    seen.add(id);
-    movies.push(movie);
-  }
-  return movies;
-}
-
-async function javtifulCatalogMovies(
-  library,
-  searchTerm,
-  requiredCount,
-  env,
-  fetchImpl,
-  deadline = 0,
-) {
-  if (!javtifulCatalogFallbackEnabled(env)) {
-    return { movies: [], exhausted: true };
-  }
-
-  const keyword = String(searchTerm || "").trim().toLowerCase();
-  const supportsFallback = keyword
-    ? library?.id === PLAYABLE_SEARCH_LIBRARY_ID
-    : Boolean(javtifulCatalogPath(library));
-  if (!supportsFallback) {
-    return { movies: [], exhausted: true };
-  }
-  const exactCode = exactSearchCode(searchTerm);
-  const movies = [];
-  const seen = new Set();
-  let exhausted = false;
-
-  for (let page = 1; page <= JAVTIFUL_CATALOG_MAX_PAGES; page += 1) {
-    const url = new URL(
-      keyword ? "/zh/search" : javtifulCatalogPath(library),
-      JAVTIFUL_ORIGIN,
-    );
-    if (keyword) url.searchParams.set("q", searchTerm);
-    if (page > 1) url.searchParams.set("page", String(page));
-
-    const remaining = deadline > 0 ? deadline - Date.now() : JAVTIFUL_CATALOG_TIMEOUT_MS;
-    if (remaining <= 0) break;
-    let html;
-    try {
-      html = await fetchSelfHostedPageText(
-        fetchImpl,
-        url,
-        { accept: "text/html", "user-agent": SELF_HOSTED_PAGE_USER_AGENT },
-        Math.min(JAVTIFUL_CATALOG_TIMEOUT_MS, remaining),
-        { maxAttempts: 1 },
-      );
-    } catch {
-      break;
-    }
-
-    const pageMovies = parseJavtifulCatalogMovies(html, library);
-    if (!pageMovies.length) {
-      exhausted = true;
-      break;
-    }
-    for (const movie of pageMovies) {
-      const code = movieNumber(movie);
-      const haystack = `${code} ${movie.title}`.toLowerCase();
-      if (keyword && exactCode && code !== exactCode) continue;
-      if (keyword && !exactCode && !haystack.includes(keyword)) continue;
-      const key = String(movie.id || movie.number || "");
-      if (!key || seen.has(key)) continue;
-      seen.add(key);
-      movies.push(movie);
-      if (movies.length >= requiredCount) break;
-    }
-    if (movies.length >= requiredCount) break;
-    if (pageMovies.length < 1) {
-      exhausted = true;
-      break;
-    }
-  }
-
-  return { movies, exhausted: exhausted || movies.length < requiredCount };
-}
-
 // 抓取分类/搜索结果（不依赖具体客户端地址，所以可以整块缓存复用）。
 // 过滤、去重、排序都基于原始影片对象，映射成 Emby 条目放到每次请求里做。
 async function loadMovieCatalogPage(options) {
@@ -10848,25 +11268,6 @@ async function loadMovieCatalogPage(options) {
       }).then(moviesFromPayload),
       collect,
     });
-  }
-
-  // JavDB 的公开目录接口升级后可能对匿名请求返回 UpgradeRequired，
-  // fetchPagesInParallel 会把这类失败降级成“没有结果”，而 WWPlayer 看到的
-  // 就是已登录但 0 部影片。只有主目录完全没有返回条目时才启用公开目录兜底，
-  // 不混入正常 JavDB 结果，也不改变已有排序和播放解析。
-  if (matchingMovies.length === 0 && javtifulCatalogFallbackEnabled(env)) {
-    const fallback = await javtifulCatalogMovies(
-      library,
-      searchTerm,
-      Math.max(1, requiredCount),
-      env,
-      fetchImpl,
-      deadline,
-    );
-    if (fallback.movies.length) {
-      collect(fallback.movies);
-      sourceExhausted = fallback.exhausted;
-    }
   }
 
   const sortedMovies = needsFullCatalog
@@ -19941,6 +20342,9 @@ export function resetEmbyCachesForTests() {
   LIST_WINDOW_CACHE.clear();
   API_TOKEN_CACHE.clear();
   SHARED_API_TOKEN_CACHE.clear();
+  JAVDB_AUTH_STATES.clear();
+  JAVDB_AUTH_STATE_INFLIGHT.clear();
+  JAVDB_DEVICE_REGISTRATIONS.clear();
   MOVIE_ID_TO_NUMBER_CACHE.clear();
   MEDIA_SEGMENT_BODY_CACHE.clear();
   MEDIA_SEGMENT_PREFIX_CACHE.clear();

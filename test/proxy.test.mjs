@@ -12,6 +12,7 @@ import {
 } from "../src/proxy.js";
 import {
   createJavdbSignature,
+  createJavdbXjdSignatureForTests,
   createEmbyConcurrencyGateForTests,
   createMediaParallelRangeCoordinatorForTests,
   createMediaUpstreamSchedulerForTests,
@@ -22,6 +23,9 @@ import {
   mediaSourceDisplayNameForTests,
   mediaSourceIdForIndexForTests,
   mediaSourceIdsForVariantsForTests,
+  javdbRequestForTests,
+  parseJavdbPublicMovieDetailForTests,
+  parseJavdbPublicSearchPageForTests,
   rewriteHlsManifestCachedForTests,
   resolvedVideoCacheKeyForTests,
   resolvedVideoCacheIsTrustworthyForTests,
@@ -1133,6 +1137,206 @@ test("creates the same JavDB MD5 signature format as the web client", () => {
   assert.equal(
     createJavdbSignature(1700000000),
     "1700000000.lpw6vgqzsp.dacaffcd8b4e1b35c2752f065e906f3a",
+  );
+});
+
+test("creates the current X-JD v2 signature format", async () => {
+  assert.equal(
+    await createJavdbXjdSignatureForTests(
+      "zgderkluz0",
+      "e1184d85e8e82e466ecc6d6932462eeae0ef6856f15288222234d107b1f812b6",
+      "POST",
+      "/api/v2/devices",
+      "",
+      "",
+      1784134914,
+      "abcdefghijklmnop",
+    ),
+    "46a2d29d2c75c50bb24ab8e1aad8409427f767863d61a2e4a442013c379a0f07",
+  );
+});
+
+test("registers one anonymous device after UpgradeRequired and retries the catalog without a user token", async () => {
+  resetEmbyCachesForTests();
+  const env = { JAVDB_API_ORIGIN: "https://xjd-test.example/api" };
+  const calls = [];
+  const fetchImpl = async (url, init = {}) => {
+    const target = new URL(String(url));
+    const headers = new Headers(init.headers);
+    calls.push({ path: target.pathname, headers, query: target.searchParams });
+    if (target.pathname === "/api/v2/devices") {
+      assert.equal(init.method, "POST");
+      assert.equal(headers.get("x-jd-key"), "zgderkluz0");
+      assert.ok(headers.get("x-jd-sign"));
+      return new Response(JSON.stringify({
+        success: 1,
+        data: { device_id: "fixture-device", device_secret: "fixture-secret" },
+      }));
+    }
+    if (target.pathname === "/api/v1/movies/latest") {
+      if (headers.has("jdsignature")) {
+        return new Response(JSON.stringify({
+          success: 0,
+          action: "UpgradeRequired",
+          message: "UpgradeRequired",
+        }));
+      }
+      assert.equal(headers.get("x-jd-device"), "fixture-device");
+      assert.ok(headers.get("x-jd-sign"));
+      assert.equal(headers.has("authorization"), false);
+      assert.equal(target.searchParams.get("app_version"), "1.9.44");
+      return new Response(JSON.stringify({
+        success: 1,
+        data: { movies: [{ id: "fixture-id", number: "TEST-901" }] },
+      }));
+    }
+    throw new Error(`unexpected JavDB request: ${target}`);
+  };
+
+  const first = await javdbRequestForTests(
+    "/v1/movies/latest",
+    env,
+    fetchImpl,
+    { query: { page: 1, limit: 1 } },
+  );
+  const second = await javdbRequestForTests(
+    "/v1/movies/latest",
+    env,
+    fetchImpl,
+    { query: { page: 2, limit: 1 } },
+  );
+
+  assert.equal(first.movies[0].number, "TEST-901");
+  assert.equal(second.movies[0].number, "TEST-901");
+  assert.equal(calls.filter((call) => call.path === "/api/v2/devices").length, 1);
+  assert.equal(calls.filter((call) => call.path === "/api/v1/movies/latest").length, 3);
+});
+
+test("parses public JavDB search cards and pagination without authentication", () => {
+  const html = `
+    <div class="movie-list">
+      <div class="item">
+        <a href="/v/DR50v3" class="box" title="Public movie title">
+          <div class="cover"><span class="tag-can-play crack">Playable</span>
+            <img src="https://c0.jdbstatic.com/covers/dr/DR50v3.jpg" />
+          </div>
+          <div class="video-title"><strong>HAWA-391</strong> Public movie title</div>
+          <div class="meta">2026-12-17</div>
+          <div class="tags"><span class="tag">中文字幕</span><span class="tag">Drama</span></div>
+        </a>
+      </div>
+    </div>
+    <a href="/?page=2&amp;q=HAWA-391">Next</a>`;
+  const result = parseJavdbPublicSearchPageForTests(html, 1);
+
+  assert.equal(result.hasNextPage, true);
+  assert.equal(result.movies.length, 1);
+  assert.equal(result.movies[0].id, "DR50v3");
+  assert.equal(result.movies[0].number, "HAWA-391");
+  assert.equal(result.movies[0].can_play, true);
+  assert.equal(result.movies[0].has_cnsub, true);
+  assert.deepEqual(result.movies[0].tags, ["中文字幕", "Drama"]);
+  assert.equal(result.movies[0].cover_url, "https://c0.jdbstatic.com/covers/dr/DR50v3.jpg");
+});
+
+test("parses public JavDB detail metadata and preview images without authentication", () => {
+  const html = `
+    <link rel="canonical" href="https://javdb.com/v/DR50v3" />
+    <div class="video-detail">
+      <h2 class="title is-4"><strong class="current-title">Public movie title</strong></h2>
+      <img class="video-cover" src="https://c0.jdbstatic.com/covers/dr/DR50v3.jpg" />
+      <div class="play-button"></div>
+      <nav class="panel movie-panel-info">
+        <div class="panel-block first-block"><strong>番號:</strong>
+          <span class="value"><a>HAWA-391</a></span>
+          <a data-clipboard-text="HAWA-391"></a>
+        </div>
+        <div class="panel-block"><strong>日期:</strong><span class="value">2026-12-17</span></div>
+        <div class="panel-block"><strong>時長:</strong><span class="value">120 分鐘</span></div>
+        <div class="panel-block"><strong>導演:</strong><span class="value"><a>Director</a></span></div>
+        <div class="panel-block"><strong>片商:</strong><span class="value"><a>Studio</a></span></div>
+        <div class="panel-block"><strong>系列:</strong><span class="value"><a>Series</a></span></div>
+        <div class="panel-block"><strong>類別:</strong><span class="value"><a>Drama</a></span></div>
+        <div class="panel-block"><strong>演員:</strong><span class="value"><a>Actor One</a></span></div>
+      </nav>
+      <div class="tile-images preview-images">
+        <a class="tile-item" href="https://c0.jdbstatic.com/samples/dr/DR50v3_l_1.jpg"><img /></a>
+      </div>
+    </div>`;
+  const movie = parseJavdbPublicMovieDetailForTests(html, "fallback-id");
+
+  assert.equal(movie.id, "DR50v3");
+  assert.equal(movie.number, "HAWA-391");
+  assert.equal(movie.title, "Public movie title");
+  assert.equal(movie.release_date, "2026-12-17");
+  assert.equal(movie.duration, 120);
+  assert.equal(movie.director_name, "Director");
+  assert.equal(movie.maker_name, "Studio");
+  assert.equal(movie.series_name, "Series");
+  assert.deepEqual(movie.tags, ["Drama"]);
+  assert.deepEqual(movie.actors, [{ name: "Actor One" }]);
+  assert.equal(movie.preview_images.length, 1);
+});
+
+test("falls back to anonymous public JavDB HTML when API search requires a JWT", async () => {
+  resetEmbyCachesForTests();
+  const html = `
+    <div class="movie-list"><div class="item">
+      <a href="/v/DR50v3" class="box" title="Public movie title">
+        <div class="cover"><span class="tag-can-play">Playable</span>
+          <img src="https://c0.jdbstatic.com/covers/dr/DR50v3.jpg" />
+        </div>
+        <div class="video-title"><strong>HAWA-391</strong> Public movie title</div>
+        <div class="meta">2026-12-17</div>
+        <div class="tags"><span class="tag">中文字幕</span></div>
+      </a>
+    </div></div>`;
+  assert.equal(parseJavdbPublicSearchPageForTests(html, 1).hasNextPage, false);
+  const calls = [];
+  const fetchImpl = async (url, init = {}) => {
+    const target = new URL(String(url));
+    const headers = new Headers(init.headers);
+    calls.push({ host: target.hostname, path: target.pathname, query: target.search, headers });
+    if (target.hostname === "html-fallback.example" && target.pathname === "/api/v2/search") {
+      if (headers.has("jdsignature")) {
+        return new Response(JSON.stringify({ action: "UpgradeRequired", success: 0 }));
+      }
+      return new Response(JSON.stringify({
+        action: "JWTVerificationError",
+        message: "Invalid Signature",
+        success: 0,
+      }));
+    }
+    if (target.hostname === "html-fallback.example" && target.pathname === "/api/v2/devices") {
+      return new Response(JSON.stringify({
+        success: 1,
+        data: { device_id: "fixture-device", device_secret: "fixture-secret" },
+      }));
+    }
+    if (target.hostname === "javdb.com" && target.pathname === "/search") {
+      assert.equal(headers.has("cookie"), false);
+      assert.equal(headers.has("authorization"), false);
+      return new Response(html, { headers: { "content-type": "text/html; charset=utf-8" } });
+    }
+    throw new Error(`unexpected anonymous lookup: ${target}`);
+  };
+
+  const response = await handleProxy(
+    new Request("https://clone.example/Items?ParentId=bbjavdb-censored&SearchTerm=HAWA-391&Limit=10"),
+    { JAVDB_API_ORIGIN: "https://html-fallback.example/api" },
+    {},
+    fetchImpl,
+  );
+  const payload = await response.json();
+
+  assert.equal(response.status, 200);
+  assert.equal(payload.Items[0].Id, "DR50v3");
+  assert.match(payload.Items[0].Name, /HAWA-391/);
+  assert.equal(
+    calls.filter((call) => call.host === "javdb.com").length,
+    1,
+    calls.filter((call) => call.host === "javdb.com")
+      .map((call) => `${call.path}${call.query}`).join(", "),
   );
 });
 
@@ -3170,100 +3374,40 @@ test("keeps guest catalog requests anonymous when no shared account is configure
   assert.equal(authorization, null);
 });
 
-test("falls back to the public Javtiful catalog when anonymous JavDB is upgraded", async () => {
-  resetEmbyCachesForTests();
-  const catalogHtml = `
-    <article class="video-card">
-      <a href="/zh/100001-test-001-public/preview" class="video-card__thumbnail">
-        <img data-front-lazy-src="/uploads/test-cover.jpg" alt="cover">
-        <span class="video-card__type">Public</span>
-        <span class="video-card__details"><strong>FHD</strong>01:20:00</span>
-      </a>
-      <div class="video-card__copy">
-        <a href="/zh/100001-test-001-public/preview" class="video-card__title" title="TEST-001 Public Movie">TEST-001 Public Movie</a>
-      </div>
-    </article>`;
-  const response = await handleProxy(
-    new Request(
-      "https://clone.example/Items?ParentId=bbjavdb-censored&Limit=1",
-    ),
-    {
-      JAVTIFUL_CATALOG_FALLBACK: "true",
-      JAVDB_API_ORIGIN: "https://upgrade-test.example/api",
-    },
-    {},
-    async (url) => {
-      const target = String(url);
-      if (target.includes("upgrade-test.example/api/v1/movies/latest")) {
-        return new Response(
-          JSON.stringify({
-            success: 0,
-            action: "UpgradeRequired",
-            message: "UpgradeRequired",
-          }),
-          { headers: { "content-type": "application/json" } },
-        );
-      }
-      if (target.startsWith("https://javtiful.com/zh/")) {
-        return new Response(catalogHtml, {
-          headers: { "content-type": "text/html; charset=utf-8" },
-        });
-      }
-      throw new Error(`unexpected fallback request: ${target}`);
-    },
-  );
+test("does not use Javtiful to fill catalog or search results", async () => {
+  let javtifulCalls = 0;
+  const fetchImpl = async (url) => {
+    const target = String(url);
+    if (target.startsWith("https://javtiful.com/")) javtifulCalls += 1;
+    return new Response(
+      JSON.stringify({ action: "UpgradeRequired", message: "UpgradeRequired" }),
+      { headers: { "content-type": "application/json" } },
+    );
+  };
 
-  const payload = await response.json();
-  assert.equal(response.status, 200);
-  assert.ok(payload.TotalRecordCount >= 1);
-  assert.equal(payload.Items.length, 1);
-  assert.equal(payload.Items[0].Id, "TEST-001");
-  assert.equal(payload.Items[0].Name, "TEST-001 Public Movie");
-  assert.equal(payload.Items[0].PlayAccess, "Full");
+  for (const requestUrl of [
+    "https://clone.example/Items?ParentId=bbjavdb-censored&Limit=1",
+    "https://clone.example/Items?SearchTerm=TEST-001&Limit=10",
+  ]) {
+    resetEmbyCachesForTests();
+    const response = await handleProxy(
+      new Request(requestUrl),
+      {
+        // Ignore any stale Cloudflare variable from deployments made before removal.
+        JAVTIFUL_CATALOG_FALLBACK: "true",
+        JAVDB_API_ORIGIN: "https://upgrade-test.example/api",
+      },
+      {},
+      fetchImpl,
+    );
+    const payload = await response.json();
+    assert.equal(response.status, 200);
+    assert.deepEqual(payload.Items, []);
+  }
+  assert.equal(javtifulCalls, 0);
 });
 
-test("uses the public Javtiful directory for global search after JavDB upgrades", async () => {
-  resetEmbyCachesForTests();
-  const catalogHtml = `
-    <article class="video-card">
-      <a href="/zh/video/100001/test-001-public" class="video-card__thumbnail">
-        <img data-front-lazy-src="/uploads/test-cover.jpg" alt="cover">
-      </a>
-      <div class="video-card__copy">
-        <a href="/zh/video/100001/test-001-public" class="video-card__title" title="TEST-001 Public Movie">TEST-001 Public Movie</a>
-      </div>
-    </article>`;
-  const response = await handleProxy(
-    new Request("https://clone.example/Items?SearchTerm=TEST-001&Limit=10"),
-    {
-      JAVTIFUL_CATALOG_FALLBACK: "true",
-      JAVDB_API_ORIGIN: "https://upgrade-search.example/api",
-    },
-    {},
-    async (url) => {
-      const target = String(url);
-      if (target.startsWith("https://upgrade-search.example/api/")) {
-        return new Response(
-          JSON.stringify({ action: "UpgradeRequired", message: "UpgradeRequired" }),
-          { headers: { "content-type": "application/json" } },
-        );
-      }
-      if (target === "https://javtiful.com/zh/search?q=TEST-001") {
-        return new Response(catalogHtml, {
-          headers: { "content-type": "text/html; charset=utf-8" },
-        });
-      }
-      throw new Error(`unexpected fallback request: ${target}`);
-    },
-  );
-
-  const payload = await response.json();
-  assert.equal(response.status, 200);
-  assert.equal(payload.Items.length, 1);
-  assert.equal(payload.Items[0].Id, "TEST-001");
-});
-
-test("does not label Javtiful fallback entries as Chinese-subtitled or FC2", async () => {
+test("does not request Javtiful for unsupported catalog categories", async () => {
   resetEmbyCachesForTests();
   let javtifulCalls = 0;
   const fetchImpl = async (url) => {
@@ -3280,7 +3424,6 @@ test("does not label Javtiful fallback entries as Chinese-subtitled or FC2", asy
     const response = await handleProxy(
       new Request(`https://clone.example/Items?ParentId=${parentId}&Limit=1`),
       {
-        JAVTIFUL_CATALOG_FALLBACK: "true",
         JAVDB_API_ORIGIN: "https://upgrade-categories.example/api",
       },
       {},
@@ -7654,10 +7797,24 @@ test("loads Javtiful ticket sources through the playback handshake", async () =>
   assert.equal(calls.filter((target) => target === sourceUrl).length, 1);
 });
 
-test("maps a list item id to its number for the anonymous Javtiful fallback", async () => {
+test("maps a list item id through JavDB public details and keeps Javtiful as a playback source", async () => {
   resetEmbyCachesForTests();
+  const javdbDetailUrl = "https://javdb.com/v/ABF005X";
   const detailUrl = "https://javtiful.com/zh/video/12345/ABF-005";
   const sourceUrl = "https://fast-stream.jav.si/abf-005/720.mp4";
+  const javdbSearchHtml = `
+    <a href="/v/ABF005X" class="box" title="ABF-005 Public title">
+      <div class="video-title"><strong>ABF-005</strong> Public title</div>
+    </a>`;
+  const javdbDetailHtml = `
+    <link rel="canonical" href="${javdbDetailUrl}" />
+    <h2 class="title is-4"><strong class="current-title">ABF-005 Public title</strong></h2>
+    <img class="video-cover" src="https://c0.jdbstatic.com/covers/ab/ABF005X.jpg" />
+    <nav class="panel movie-panel-info">
+      <div class="panel-block first-block"><strong>番號:</strong>
+        <span class="value"><a>ABF-005</a></span><a data-clipboard-text="ABF-005"></a>
+      </div>
+    </nav>`;
   const calls = [];
   await handleProxy(
     new Request("https://clone.example/Items?Limit=1&Recursive=true"),
@@ -7704,6 +7861,16 @@ test("maps a list item id to its number for the anonymous Javtiful fallback", as
           }),
           { headers: { "content-type": "application/json" } },
         );
+      }
+      if (target === "https://javdb.com/search?q=ABF-005") {
+        return new Response(javdbSearchHtml, {
+          headers: { "content-type": "text/html; charset=utf-8" },
+        });
+      }
+      if (target === javdbDetailUrl) {
+        return new Response(javdbDetailHtml, {
+          headers: { "content-type": "text/html; charset=utf-8" },
+        });
       }
       if (target === "https://javtiful.com/zh/search?q=ABF-005") {
         return new Response(
@@ -7759,6 +7926,8 @@ test("maps a list item id to its number for the anonymous Javtiful fallback", as
   const payload = await response.json();
   assert.equal(response.status, 200);
   assert.equal(calls.some((target) => target.includes("/v4/movies/35")), true);
+  assert.equal(calls.includes("https://javdb.com/search?q=ABF-005"), true);
+  assert.equal(calls.includes(javdbDetailUrl), true);
   assert.equal(
     calls.some((target) => target === "https://javtiful.com/zh/search?q=ABF-005"),
     true,
