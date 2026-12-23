@@ -19450,9 +19450,11 @@ async function handleEmbyInternal(request, env = {}, fetchImpl = fetch, ctx = nu
               status: bridgeResponse.status,
             }));
           } else {
+            const bridgeErrorBody = await bridgeResponse.text();
             console.warn(JSON.stringify({
               message: "Pages search bridge returned an error",
               status: bridgeResponse.status,
+              body: bridgeErrorBody.slice(0, 240),
             }));
           }
         } catch (error) {
