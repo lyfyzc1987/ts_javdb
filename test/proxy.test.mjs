@@ -1715,6 +1715,52 @@ test("falls back to Microlink when Jina rate-limits public JavDB search", async 
   assert.equal(microlinkCalls, 1);
 });
 
+test("finds an exact code from cached series-prefix pages when readers are throttled", async () => {
+  resetEmbyCachesForTests();
+  const prefixHtml = `<!doctype html><html><body><div class="movie-list">
+    <a href="/v/NQ7Mdg" class="box"><div class="cover"><span class="tag-can-play">Playable</span></div>
+      <div class="video-title"><strong>RCTD-740</strong> Exact result</div>
+    </a></div></body></html>`;
+  const prefixResponse = await handleProxy(
+    new Request(
+      "https://clone.example/Items?SearchTerm=rctd&Recursive=true&IncludeItemTypes=Movie&Limit=10",
+    ),
+    { JAVDB_PUBLIC_SEARCH_ONLY: "true" },
+    {},
+    async () => new Response(prefixHtml, {
+      headers: { "content-type": "text/html; charset=utf-8" },
+    }),
+  );
+  assert.equal(prefixResponse.status, 200);
+
+  let readerCalls = 0;
+  const exactResponse = await handleProxy(
+    new Request(
+      "https://clone.example/Items?SearchTerm=RCTD-740&Recursive=true&IncludeItemTypes=Movie&Limit=10",
+    ),
+    { JAVDB_PUBLIC_SEARCH_ONLY: "true" },
+    {},
+    async (url) => {
+      const target = new URL(String(url));
+      if (target.hostname === "javdb.com") {
+        return new Response("<html><title>Login | JavDB</title></html>", {
+          headers: { "content-type": "text/html" },
+        });
+      }
+      if (target.hostname === "r.jina.ai" || target.hostname === "api.microlink.io") {
+        readerCalls += 1;
+        return new Response("reader rate limited", { status: 429 });
+      }
+      throw new Error(`unexpected exact-code fallback request: ${target}`);
+    },
+  );
+  const payload = await exactResponse.json();
+
+  assert.equal(exactResponse.status, 200);
+  assert.deepEqual(payload.Items.map((item) => item.Id), ["NQ7Mdg"]);
+  assert.equal(readerCalls > 0, true);
+});
+
 test("serves Emby system metadata without contacting the upstream", async () => {
   const response = await handleProxy(
     new Request("https://clone.example/emby/System/Info/Public"),

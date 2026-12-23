@@ -199,7 +199,7 @@ const HLS_PLAYLIST_SCAN_MAX_LINES = 128;
 const ITEM_DTO_ETAG_VERSION = "item-dto-v41";
 // 部署标记：客户端忽略这个未知字段，运维侧可据此确认“新代码是否真的上线”，
 // 用来区分“修了没生效”和“根本没部署”。
-const SERVER_BUILD_ID = "2026-12-23-search-rate-limit-cache-2";
+const SERVER_BUILD_ID = "2026-12-23-search-rate-limit-cache-3";
 // 播放源还没解析完的详情 DTO 会带上“时间桶”参与 ETag 计算：同一个桶内
 // ETag 稳定（客户端可以正常命中 304），跨桶后 ETag 必然变化。
 // Emby 客户端会把整份 DTO 缓存在本地库里，只有 ETag 变化才会真正替换缓存；
@@ -9739,6 +9739,10 @@ function exactSearchCode(searchTerm) {
   return movieNumberFromText(String(searchTerm || "").trim());
 }
 
+function movieNumberPrefixForExactCode(code) {
+  return /^([a-z]{2,6})-\d{2,5}$/i.exec(String(code || ""))?.[1] || "";
+}
+
 function isMovieNumberPrefixSearch(searchTerm) {
   const term = String(searchTerm || "").trim();
   return /^[a-z]{2,6}\d{0,4}$/i.test(term) && !exactSearchCode(term);
@@ -11552,6 +11556,29 @@ async function loadMovieCatalogPage(options) {
         movies: matchingMovies,
         seen,
         searchTerm,
+        exactCode,
+        filterBy: "",
+        env,
+        fetchImpl,
+        upstreamToken,
+        needsFullCatalog,
+        requiredCount,
+        deadline,
+        acceptMovie: (movie) => library.matches(movie),
+        onFailure: (error) => {
+          searchSourceFailure ||= error;
+        },
+      });
+    }
+    const numberPrefix = movieNumberPrefixForExactCode(exactCode);
+    if (
+      numberPrefix &&
+      !matchingMovies.some((movie) => movieMatchesExactSearch(movie, exactCode))
+    ) {
+      sourceExhausted = await collectSearchRoundMovies({
+        movies: matchingMovies,
+        seen,
+        searchTerm: numberPrefix,
         exactCode,
         filterBy: "",
         env,
