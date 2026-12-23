@@ -9862,6 +9862,7 @@ async function collectSearchRoundMovies(options) {
     requiredCount = 0,
     deadline = 0,
     acceptMovie,
+    onFailure = () => {},
   } = options;
 
   // 单字关键词要补 "*" 上游才返回结果（见 upstreamSearchQuery 注释）。
@@ -9914,9 +9915,15 @@ async function collectSearchRoundMovies(options) {
           publicError = error;
         }
       }
-      if (apiError && !publicPage) throw apiError;
+      if (apiError && !publicPage) {
+        onFailure(apiError);
+        throw apiError;
+      }
       if (apiMovies.length === 0 && !publicPage) {
-        throw publicError || new Error("JavDB search sources are temporarily unavailable");
+        const error = publicError ||
+          new Error("JavDB search sources are temporarily unavailable");
+        onFailure(error);
+        throw error;
       }
       pageHasMore.set(page, {
         apiAvailable: !apiError,
@@ -11286,6 +11293,7 @@ async function loadMovieCatalogPage(options) {
   const sourceFilter = sourceFilterForSearch(library, exactCode);
   const matchingMovies = [];
   const seen = new Set();
+  let searchSourceFailure = null;
   const collect = (movies) => {
     for (const movie of movies) {
       if (!library.matches(movie) && !movieMatchesExactSearch(movie, exactCode)) {
@@ -11314,6 +11322,9 @@ async function loadMovieCatalogPage(options) {
       requiredCount,
       deadline,
       acceptMovie: (movie) => library.matches(movie),
+      onFailure: (error) => {
+        searchSourceFailure ||= error;
+      },
     });
     if (
       exactCode &&
@@ -11332,10 +11343,20 @@ async function loadMovieCatalogPage(options) {
         requiredCount,
         deadline,
         acceptMovie: (movie) => library.matches(movie),
+        onFailure: (error) => {
+          searchSourceFailure ||= error;
+        },
       });
     }
     if (!matchingMovies.length && !sourceExhausted) {
-      throw new Error("JavDB search is temporarily unavailable; retry the request");
+      const sourceError = searchSourceFailure instanceof Error
+        ? searchSourceFailure.message
+        : "";
+      throw new Error(
+        sourceError
+          ? `JavDB search is temporarily unavailable (${sourceError}); retry the request`
+          : "JavDB search is temporarily unavailable; retry the request",
+      );
     }
   } else {
     sourceExhausted = await fetchPagesInParallel({

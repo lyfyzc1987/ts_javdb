@@ -1523,7 +1523,9 @@ test("does not turn a JavDB login page and reader outage into a zero-result sear
   );
 
   assert.equal(response.status, 502);
-  assert.match((await response.json()).Message, /temporarily unavailable/i);
+  const payload = await response.json();
+  assert.match(payload.Message, /temporarily unavailable/i);
+  assert.match(payload.Message, /Self-hosted resolver HTTP 503/i);
 });
 
 test("serves Emby system metadata without contacting the upstream", async () => {
