@@ -792,6 +792,23 @@ async function persistJavdbAuthState(env, state) {
   }
 }
 
+async function invalidateJavdbAuthState(env, state) {
+  const origin = apiOrigin(env);
+  state.mode = "legacy";
+  state.credentials = null;
+  JAVDB_AUTH_STATES.set(origin, state);
+  const db = playbackDb(env);
+  if (!db) return;
+  try {
+    await db
+      .prepare("DELETE FROM playback_json WHERE namespace = ? AND key = ?")
+      .bind(JAVDB_DEVICE_NAMESPACE, origin)
+      .run();
+  } catch {
+    // The new registration overwrites D1 when it succeeds; a failed delete must not block it.
+  }
+}
+
 async function registerJavdbAnonymousDevice(env, fetchImpl, state, deadline = 0) {
   const origin = apiOrigin(env);
   const inflight = JAVDB_DEVICE_REGISTRATIONS.get(origin);
@@ -922,6 +939,12 @@ function isJavdbLegacySignatureError(error) {
     /請更新\s*App|请更新\s*App|更新 App 到最新版本/i.test(
       String(error instanceof Error ? error.message : error || ""),
     );
+}
+
+function isJavdbInvalidSignatureError(error) {
+  return /invalid\s+signature/i.test(
+    String(error instanceof Error ? error.message : error || ""),
+  );
 }
 
 function upstreamOrigin(env) {
@@ -9336,9 +9359,10 @@ async function javdbRequest(path, env, fetchImpl, options = {}) {
     try {
       return await perform(true);
     } catch (error) {
-      if (error?.action !== "DeviceExpired") throw error;
-      state.mode = "legacy";
-      state.credentials = null;
+      if (error?.action !== "DeviceExpired" && !isJavdbInvalidSignatureError(error)) {
+        throw error;
+      }
+      await invalidateJavdbAuthState(env, state);
       const refreshed = await registerJavdbAnonymousDevice(
         env,
         fetchImpl,
@@ -9352,7 +9376,9 @@ async function javdbRequest(path, env, fetchImpl, options = {}) {
   try {
     return await perform(false);
   } catch (error) {
-    if (!isJavdbLegacySignatureError(error)) throw error;
+    if (!isJavdbLegacySignatureError(error) && !isJavdbInvalidSignatureError(error)) {
+      throw error;
+    }
     let registered;
     try {
       registered = await registerJavdbAnonymousDevice(
@@ -11192,7 +11218,7 @@ async function getMoviePage(query, env, fetchImpl, token = "", options = {}) {
   // 同一页数据短时间内直接复用：客户端返回再进、翻页回退、重复请求都不再回源。
   const cacheKey = [
     // 版本化列表键，避免旧部署留下的空/缺量快照继续被新客户端命中。
-    "movie-page-v6",
+    "movie-page-v7",
     apiOrigin(env),
     upstreamToken ? "u" : "g",
     requestedParentId,
@@ -11231,7 +11257,7 @@ async function getMoviePage(query, env, fetchImpl, token = "", options = {}) {
   };
   // 全量扫描的结果与 StartIndex 无关：整轮只扫一次，翻页从窗口里切。
   const scanWindowKey = [
-    "movie-scan-v5",
+    "movie-scan-v6",
     apiOrigin(env),
     upstreamToken ? "u" : "g",
     requestedParentId,

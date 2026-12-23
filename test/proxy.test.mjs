@@ -1212,6 +1212,65 @@ test("registers one anonymous device after UpgradeRequired and retries the catal
   assert.equal(calls.filter((call) => call.path === "/api/v1/movies/latest").length, 3);
 });
 
+test("re-registers an anonymous JavDB device when persisted X-JD credentials go stale", async () => {
+  resetEmbyCachesForTests();
+  const apiOrigin = "https://stale-xjd.example/api";
+  const db = createPlaybackD1();
+  const namespace = "javdb-anonymous-device-v1";
+  db.rows.set(
+    `${namespace}\u0000${apiOrigin}`,
+    JSON.stringify({
+      device_id: "stale-device",
+      device_secret: "stale-secret",
+      device_uuid: "persisted-uuid",
+    }),
+  );
+  const env = { JAVDB_API_ORIGIN: apiOrigin, PLAYBACK_DB: db };
+  let deviceRegistrations = 0;
+  let catalogCalls = 0;
+  const fetchImpl = async (url, init = {}) => {
+    const target = new URL(String(url));
+    const headers = new Headers(init.headers);
+    if (target.pathname === "/api/v2/devices") {
+      deviceRegistrations += 1;
+      return new Response(JSON.stringify({
+        success: 1,
+        data: { device_id: "fresh-device", device_secret: "fresh-secret" },
+      }));
+    }
+    if (target.pathname === "/api/v2/search") {
+      catalogCalls += 1;
+      if (headers.get("x-jd-device") === "stale-device") {
+        return new Response(JSON.stringify({
+          success: 0,
+          action: "JWTVerificationError",
+          message: "Invalid Signature",
+        }));
+      }
+      assert.equal(headers.get("x-jd-device"), "fresh-device");
+      return new Response(JSON.stringify({
+        success: 1,
+        data: { movies: [{ id: "fresh-movie", number: "TEST-901" }] },
+      }));
+    }
+    throw new Error(`unexpected stale-device request: ${target}`);
+  };
+
+  const payload = await javdbRequestForTests(
+    "/v2/search",
+    env,
+    fetchImpl,
+    { query: { q: "TEST-901", page: 1, type: "movie", limit: 50 } },
+  );
+  const saved = JSON.parse(db.rows.get(`${namespace}\u0000${apiOrigin}`));
+
+  assert.equal(payload.movies[0].id, "fresh-movie");
+  assert.equal(deviceRegistrations, 1);
+  assert.equal(catalogCalls, 2);
+  assert.equal(saved.device_id, "fresh-device");
+  assert.equal(saved.device_uuid, "persisted-uuid");
+});
+
 test("parses public JavDB search cards and pagination without authentication", () => {
   const html = `
     <div class="movie-list">
