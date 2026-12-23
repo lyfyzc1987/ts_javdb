@@ -1430,6 +1430,60 @@ test("searches anonymous JavDB HTML when the API succeeds with an empty result",
   );
 });
 
+test("uses complete JavDB API pages without adding a Jina request for each page", async () => {
+  resetEmbyCachesForTests();
+  const publicPages = [];
+  const apiMoviesForPage = (page) => Array.from({ length: 50 }, (_, index) => ({
+    id: `api-${page}-${index}`,
+    number: `MOTHER-${String((page - 1) * 50 + index + 1).padStart(3, "0")}`,
+    title: `Playable result ${(page - 1) * 50 + index + 1}`,
+    can_play: true,
+  }));
+  const fetchImpl = async (url, init = {}) => {
+    const target = new URL(String(url));
+    const headers = new Headers(init.headers);
+    if (target.hostname === "full-page-api.example" && target.pathname === "/api/v2/devices") {
+      return new Response(JSON.stringify({
+        success: 1,
+        data: { device_id: "fixture-device", device_secret: "fixture-secret" },
+      }));
+    }
+    if (target.hostname === "full-page-api.example" && target.pathname === "/api/v2/search") {
+      if (headers.has("jdsignature")) {
+        return new Response(JSON.stringify({ action: "UpgradeRequired", success: 0 }));
+      }
+      const page = Number(target.searchParams.get("page") || 1);
+      return new Response(JSON.stringify({
+        success: 1,
+        data: { movies: page <= 2 ? apiMoviesForPage(page) : [] },
+      }));
+    }
+    if (target.hostname === "javdb.com") {
+      publicPages.push(Number(target.searchParams.get("page") || 1));
+      return new Response('<html><body><div class="empty-message">No results</div></body></html>', {
+        headers: { "content-type": "text/html; charset=utf-8" },
+      });
+    }
+    throw new Error(`unexpected full-page search request: ${target}`);
+  };
+
+  const response = await handleProxy(
+    new Request(
+      "https://clone.example/emby/Items?SearchTerm=%E6%AF%8D&Recursive=true&IncludeItemTypes=Movie&Limit=5&SortBy=SortName&SortOrder=Ascending",
+    ),
+    { JAVDB_API_ORIGIN: "https://full-page-api.example/api" },
+    {},
+    fetchImpl,
+  );
+  const payload = await response.json();
+
+  assert.equal(response.status, 200);
+  assert.equal(payload.TotalRecordCount, 100);
+  assert.equal(publicPages.includes(1), false);
+  assert.equal(publicPages.includes(2), false);
+  assert.equal(publicPages.length > 0, true);
+});
+
 test("does not turn a JavDB login page and reader outage into a zero-result search", async () => {
   resetEmbyCachesForTests();
   const fetchImpl = async (url, init = {}) => {
@@ -2261,6 +2315,11 @@ test("returns every playable movie for a global search without a ParentId", asyn
     {},
     async (url) => {
       const target = new URL(String(url));
+      if (target.hostname === "javdb.com") {
+        return new Response('<html><body><div class="empty-message">No results</div></body></html>', {
+          headers: { "content-type": "text/html; charset=utf-8" },
+        });
+      }
       if (target.hostname === "jdforrepam.com") {
         filters.push(target.searchParams.get("movie_filter_by"));
       }
@@ -2293,7 +2352,13 @@ test("reuses one upstream scan across search pages", async () => {
     has_cnsub: true,
   }));
   const fetchImpl = async (url) => {
-    if (String(url).includes("/v2/search")) {
+    const target = new URL(String(url));
+    if (target.hostname === "javdb.com") {
+      return new Response('<html><body><div class="empty-message">No results</div></body></html>', {
+        headers: { "content-type": "text/html; charset=utf-8" },
+      });
+    }
+    if (target.pathname.includes("/v2/search")) {
       searchCalls += 1;
     }
     return new Response(
@@ -2350,7 +2415,13 @@ test("prewarms cached list pages but not broad cold upstream scans", async () =>
     has_cnsub: true,
   }));
   const fetchImpl = async (url) => {
-    const text = String(url);
+    const target = new URL(String(url));
+    if (target.hostname === "javdb.com") {
+      return new Response('<html><body><div class="empty-message">No results</div></body></html>', {
+        headers: { "content-type": "text/html; charset=utf-8" },
+      });
+    }
+    const text = target.toString();
     if (text.includes("/api/subtitle")) {
       return new Response(JSON.stringify({ code: 0, data: [] }), {
         headers: { "content-type": "application/json" },
