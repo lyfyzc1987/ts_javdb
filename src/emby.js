@@ -199,7 +199,7 @@ const HLS_PLAYLIST_SCAN_MAX_LINES = 128;
 const ITEM_DTO_ETAG_VERSION = "item-dto-v41";
 // 部署标记：客户端忽略这个未知字段，运维侧可据此确认“新代码是否真的上线”，
 // 用来区分“修了没生效”和“根本没部署”。
-const SERVER_BUILD_ID = "2026-12-23-search-rate-limit-cache-3";
+const SERVER_BUILD_ID = "2026-12-23-search-rate-limit-cache-4";
 // 播放源还没解析完的详情 DTO 会带上“时间桶”参与 ETag 计算：同一个桶内
 // ETag 稳定（客户端可以正常命中 304），跨桶后 ETag 必然变化。
 // Emby 客户端会把整份 DTO 缓存在本地库里，只有 ETag 变化才会真正替换缓存；
@@ -8857,7 +8857,7 @@ async function fetchWithRetry(
 const MOVIE_CACHE_TTL_MS = 10 * 60 * 1000;
 const RESOLVE_CACHE_TTL_MS = 30 * 60 * 1000;
 const LIST_CACHE_TTL_MS = 60 * 1000;
-const JAVDB_PUBLIC_SEARCH_PAGE_CACHE_TTL_MS = 3 * 60 * 1000;
+const JAVDB_PUBLIC_SEARCH_PAGE_CACHE_TTL_MS = 10 * 60 * 1000;
 const JAVDB_PUBLIC_SEARCH_PAGE_CACHE_MAX_ENTRIES = 200;
 // “没翻到底”的列表结果只在内存里留这么久：足够吸收同一瞬间的并发重试，
 // 又不会把一份少了几百条的列表钉住整整一分钟（客户端刷新后立刻能重新扫到全量）。
@@ -9882,7 +9882,7 @@ function parseJavdbPublicSearchPage(html, currentPage = 1) {
       }
     });
   const isSearchPage = movies.length > 0 ||
-    /class=["'][^"']*\b(?:movie-list|empty-message)\b[^"']*["']/i.test(sourceHtml);
+    /class=["'][^"']*\bempty-message\b[^"']*["']/i.test(sourceHtml);
   return { movies, hasNextPage, isSearchPage };
 }
 

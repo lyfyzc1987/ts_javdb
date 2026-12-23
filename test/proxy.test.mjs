@@ -1302,6 +1302,10 @@ test("parses public JavDB search cards and pagination without authentication", (
     true,
   );
   assert.equal(
+    parseJavdbPublicSearchPageForTests('<div class="movie-list"></div>').isSearchPage,
+    false,
+  );
+  assert.equal(
     parseJavdbPublicSearchPageForTests('<html><title>Login</title></html>').isSearchPage,
     false,
   );

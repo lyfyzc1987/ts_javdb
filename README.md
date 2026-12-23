@@ -360,7 +360,7 @@ npx wrangler pages functions build --outdir=.wrangler/pages-functions-build
 - JavDB App API 改用当前 `X-JD v2` 签名：首次遇到旧签名 `UpgradeRequired` 时，服务端自动登记匿名设备，设备凭据只保存在服务端 D1/内存中，不需要真实 JavDB 账号。
 - 若上游拒绝持久化的匿名设备签名（`Invalid Signature` / `DeviceExpired`），服务会清除旧凭据并重新登记匿名设备，再重试请求。
 - JavDB API 搜索和详情仍要求 JWT 时，搜索改用 JavDB 公开网页，详情改用公开影片页补齐番号、封面、上映日期、演员、标签和预览艺术图；播放线路继续走现有解析链。
-- 搜索同时合并 API 与 JavDB 公开网页结果；直连返回登录页时依次使用 Jina 和 Microlink 读取公开卡片，并缓存公开页 3 分钟。精确番号查询在读者服务限流时会从缓存的番号前缀页做本地严格匹配，避免相近番号误命中。只有读者服务都暂时不可用、缓存也没有结果时才返回 502。
+- 搜索同时合并 API 与 JavDB 公开网页结果；直连返回登录页时依次使用 Jina 和 Microlink 读取公开卡片，并缓存公开页 10 分钟。精确番号查询在读者服务限流时会从缓存的番号前缀页做本地严格匹配，避免相近番号误命中。只有读者服务都暂时不可用、缓存也没有结果时才返回 502。
 - `RCTD`、`FC2` 等番号前缀搜索改为逐页按需读取，不再首屏全量扫目录或并发轰击读者服务；公开 JavDB 的后续页统一走 `/search?page=N&q=...`，不再误请求首页并混入无关影片。
 - GetAV 的加密 `static.worldstatic.com` HLS 清单使用低开销紧凑代理地址重写，保留 AES 密钥、加密标记和 Range 行为，降低千段以上清单触发 Worker 1102 的概率。
 - Javtiful 不再作为片库或搜索兜底，只保留为现有播放线路解析来源。
