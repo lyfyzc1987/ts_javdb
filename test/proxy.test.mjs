@@ -1647,6 +1647,9 @@ test("does not turn a JavDB login page and reader outage into a zero-result sear
     if (target.hostname === "r.jina.ai") {
       return new Response("Reader temporarily unavailable", { status: 503 });
     }
+    if (target.hostname === "api.microlink.io") {
+      return new Response("Microlink temporarily unavailable", { status: 503 });
+    }
     throw new Error(`unexpected search outage request: ${target}`);
   };
 
@@ -1663,6 +1666,53 @@ test("does not turn a JavDB login page and reader outage into a zero-result sear
   const payload = await response.json();
   assert.match(payload.Message, /temporarily unavailable/i);
   assert.match(payload.Message, /Self-hosted resolver HTTP 503/i);
+});
+
+test("falls back to Microlink when Jina rate-limits public JavDB search", async () => {
+  resetEmbyCachesForTests();
+  let jinaCalls = 0;
+  let microlinkCalls = 0;
+  const html = `<!doctype html><html><body><div class="movie-list">
+    <a href="/v/guest-1" class="box"><div class="cover"><span class="tag-can-play">Playable</span></div>
+      <div class="video-title"><strong>GUEST-001</strong> Guest fallback result</div>
+    </a></div></body></html>`;
+  const fetchImpl = async (url) => {
+    const target = new URL(String(url));
+    if (target.hostname === "javdb.com") {
+      return new Response("<html><title>Login | JavDB</title></html>", {
+        headers: { "content-type": "text/html" },
+      });
+    }
+    if (target.hostname === "r.jina.ai") {
+      jinaCalls += 1;
+      return new Response("rate limited", {
+        status: 429,
+        headers: { "retry-after": "10" },
+      });
+    }
+    if (target.hostname === "api.microlink.io") {
+      microlinkCalls += 1;
+      return new Response(JSON.stringify({ status: "success", data: { html } }), {
+        headers: { "content-type": "application/json" },
+      });
+    }
+    throw new Error(`unexpected Microlink fallback request: ${target}`);
+  };
+
+  const response = await handleProxy(
+    new Request(
+      "https://clone.example/Items?SearchTerm=GUEST-001&Recursive=true&IncludeItemTypes=Movie&Limit=10",
+    ),
+    { JAVDB_PUBLIC_SEARCH_ONLY: "true" },
+    {},
+    fetchImpl,
+  );
+  const payload = await response.json();
+
+  assert.equal(response.status, 200);
+  assert.equal(payload.Items[0].Id, "guest-1");
+  assert.equal(jinaCalls, 1);
+  assert.equal(microlinkCalls, 1);
 });
 
 test("serves Emby system metadata without contacting the upstream", async () => {
@@ -2501,6 +2551,28 @@ test("keeps public JavDB prefix pagination on the search route", async () => {
   assert.equal(payload.Items.length, 10);
   assert.equal(payload.Items[0].Name.startsWith("RCTD-2"), true);
   assert.equal(requests.some((request) => request.page === 2), true);
+  assert.deepEqual(requests.map((request) => request.page).sort(), [1, 2]);
+
+  const requestsAfterPageTwo = requests.length;
+  const secondPage = await handleProxy(
+    new Request(
+      "https://clone.example/Items?SearchTerm=rctd&Recursive=true&IncludeItemTypes=Movie&StartIndex=30&Limit=10",
+    ),
+    { JAVDB_PUBLIC_SEARCH_ONLY: "true" },
+    {},
+    async (url) => {
+      const target = new URL(String(url));
+      requests.push({ page: Number(target.searchParams.get("page") || 1), path: target.pathname });
+      return new Response('<html><div class="empty-message">Unexpected cache miss</div></html>', {
+        headers: { "content-type": "text/html; charset=utf-8" },
+      });
+    },
+  );
+  const secondPayload = await secondPage.json();
+  assert.equal(secondPage.status, 200);
+  assert.equal(secondPayload.Items.length, 10);
+  assert.equal(secondPayload.Items[0].Name.startsWith("RCTD-21"), true);
+  assert.equal(requests.length, requestsAfterPageTwo);
 });
 
 test("returns every playable movie for a global search without a ParentId", async () => {

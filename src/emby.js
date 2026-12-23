@@ -199,7 +199,7 @@ const HLS_PLAYLIST_SCAN_MAX_LINES = 128;
 const ITEM_DTO_ETAG_VERSION = "item-dto-v41";
 // 部署标记：客户端忽略这个未知字段，运维侧可据此确认“新代码是否真的上线”，
 // 用来区分“修了没生效”和“根本没部署”。
-const SERVER_BUILD_ID = "2026-12-23-rctd-hls-compact-1";
+const SERVER_BUILD_ID = "2026-12-23-search-rate-limit-cache-2";
 // 播放源还没解析完的详情 DTO 会带上“时间桶”参与 ETag 计算：同一个桶内
 // ETag 稳定（客户端可以正常命中 304），跨桶后 ETag 必然变化。
 // Emby 客户端会把整份 DTO 缓存在本地库里，只有 ETag 变化才会真正替换缓存；
@@ -8857,6 +8857,8 @@ async function fetchWithRetry(
 const MOVIE_CACHE_TTL_MS = 10 * 60 * 1000;
 const RESOLVE_CACHE_TTL_MS = 30 * 60 * 1000;
 const LIST_CACHE_TTL_MS = 60 * 1000;
+const JAVDB_PUBLIC_SEARCH_PAGE_CACHE_TTL_MS = 3 * 60 * 1000;
+const JAVDB_PUBLIC_SEARCH_PAGE_CACHE_MAX_ENTRIES = 200;
 // “没翻到底”的列表结果只在内存里留这么久：足够吸收同一瞬间的并发重试，
 // 又不会把一份少了几百条的列表钉住整整一分钟（客户端刷新后立刻能重新扫到全量）。
 const TRUNCATED_LIST_CACHE_TTL_MS = 10 * 1000;
@@ -9118,6 +9120,10 @@ const PARTIAL_RESOLVE_CACHE = createTtlCache(
 );
 const RESOLVE_SUBTITLE_CACHE = createTtlCache(RESOLVE_CACHE_TTL_MS, MAX_RESOLVE_CACHE_ENTRIES);
 const LIST_CACHE = createTtlCache(LIST_CACHE_TTL_MS, MAX_LIST_CACHE_ENTRIES);
+const JAVDB_PUBLIC_SEARCH_PAGE_CACHE = createTtlCache(
+  JAVDB_PUBLIC_SEARCH_PAGE_CACHE_TTL_MS,
+  JAVDB_PUBLIC_SEARCH_PAGE_CACHE_MAX_ENTRIES,
+);
 const LIST_WINDOW_CACHE = createTtlCache(LIST_WINDOW_TTL_MS, MAX_LIST_WINDOW_ENTRIES);
 const API_TOKEN_CACHE = createTtlCache(60 * 1000, 500);
 const SHARED_API_TOKEN_CACHE = createTtlCache(10 * 60 * 1000, 1);
@@ -9173,6 +9179,7 @@ const EDGE_NAMESPACE_VIDEO = "video";
 const EDGE_NAMESPACE_VIDEO_PARTIAL = "video-partial";
 const EDGE_NAMESPACE_SUBTITLE = "subtitle";
 const EDGE_NAMESPACE_LIST = "list";
+const EDGE_NAMESPACE_PUBLIC_SEARCH = "public-search";
 // 解析器原始 JSON 单独缓一份（键 = code+lang，本身就是解析接口的 URL）。
 // 上游这份 JSON 冷启动要 6.6~8.7 秒才吐完，而同一个番号的线路在几分钟内不会
 // 变：缓存下来后，“首屏没等到的第二次请求”“退出详情页 20 秒后的重拉”
@@ -9875,7 +9882,13 @@ function parseJavdbPublicSearchPage(html, currentPage = 1) {
   return { movies, hasNextPage, isSearchPage };
 }
 
-async function fetchJavdbPublicSearchPage(searchTerm, page, fetchImpl, deadline = 0) {
+async function loadJavdbPublicSearchPage(
+  searchTerm,
+  page,
+  fetchImpl,
+  deadline = 0,
+  env = {},
+) {
   const url = new URL("/search", JAVDB_PUBLIC_ORIGIN);
   url.searchParams.set("q", String(searchTerm || "").trim());
   if (page > 1) url.searchParams.set("page", String(page));
@@ -9903,37 +9916,120 @@ async function fetchJavdbPublicSearchPage(searchTerm, page, fetchImpl, deadline 
       const parsed = parseJavdbPublicSearchPage(html, page);
       if (parsed.isSearchPage) return parsed;
     } catch {
-      // JavDB may answer anonymous edge requests with a login page. Retry through
-      // Jina's HTML response, which preserves the public movie cards for parsing.
+      // JavDB may answer anonymous edge requests with a login page.
     }
   }
 
+  let lastError = null;
   const jinaBudget = pageBudget();
-  if (jinaBudget <= 0) {
-    throw new Error("JavDB public search deadline reached");
+  if (jinaBudget > 0 && !jinaRateLimited()) {
+    const jinaUrl = new URL(
+      `${JINA_READER_ORIGIN}/http://javdb.com${url.pathname}${url.search}`,
+    );
+    try {
+      const html = await fetchSelfHostedPageText(
+        fetchImpl,
+        jinaUrl,
+        {
+          accept: "text/html",
+          "x-respond-with": "html",
+          "user-agent": SELF_HOSTED_PAGE_USER_AGENT,
+        },
+        Math.min(SELF_HOSTED_PAGE_TIMEOUT_MS, jinaBudget),
+        {
+          maxAttempts: 1,
+          onRateLimit: (retryAfter) => noteJinaRateLimit(retryAfter),
+        },
+      );
+      if (!/<(?:!doctype\s+html|html|a)\b/i.test(html)) {
+        throw new Error("JavDB reader returned non-HTML");
+      }
+      const publicResult = parseJavdbPublicSearchPage(html, page);
+      if (publicResult.isSearchPage) return publicResult;
+      throw new Error("JavDB reader did not return a search results page");
+    } catch (error) {
+      lastError = error;
+      if (/\b429\b/.test(String(error instanceof Error ? error.message : error))) {
+        noteJinaRateLimit(0);
+      }
+    }
   }
-  const jinaUrl = new URL(
-    `${JINA_READER_ORIGIN}/http://javdb.com${url.pathname}${url.search}`,
+
+  const microlinkBudget = pageBudget();
+  if (microlinkBudget > 0) {
+    try {
+      const body = await fetchSelfHostedPageText(
+        fetchImpl,
+        microlinkReaderUrl(url, env),
+        {},
+        Math.min(MICROLINK_READER_TIMEOUT_MS, microlinkBudget),
+        { maxAttempts: 1 },
+      );
+      const html = microlinkRenderedHtml(body);
+      if (!html) throw new Error("JavDB Microlink reader returned no HTML");
+      const publicResult = parseJavdbPublicSearchPage(html, page);
+      if (!publicResult.isSearchPage) {
+        throw new Error("JavDB Microlink reader did not return a search results page");
+      }
+      return publicResult;
+    } catch (error) {
+      lastError = error;
+    }
+  }
+
+  if (lastError) throw lastError;
+  throw new Error("JavDB public search deadline reached");
+}
+
+function isJavdbPublicSearchPage(value) {
+  return Boolean(
+    value?.isSearchPage === true &&
+    Array.isArray(value.movies) &&
+    typeof value.hasNextPage === "boolean",
   );
-  const html = await fetchSelfHostedPageText(
-    fetchImpl,
-    jinaUrl,
-    {
-      accept: "text/html",
-      "x-respond-with": "html",
-      "user-agent": SELF_HOSTED_PAGE_USER_AGENT,
-    },
-    Math.min(SELF_HOSTED_PAGE_TIMEOUT_MS, jinaBudget),
-    { maxAttempts: 1 },
-  );
-  if (!/<(?:!doctype\s+html|html|a)\b/i.test(html)) {
-    throw new Error("JavDB reader returned non-HTML");
-  }
-  const publicResult = parseJavdbPublicSearchPage(html, page);
-  if (!publicResult.isSearchPage) {
-    throw new Error("JavDB reader did not return a search results page");
-  }
-  return publicResult;
+}
+
+async function fetchJavdbPublicSearchPage(
+  searchTerm,
+  page,
+  fetchImpl,
+  deadline = 0,
+  env = {},
+) {
+  const key = [
+    "javdb-public-search-v2",
+    String(searchTerm || "").trim().toLowerCase(),
+    Math.max(1, Number(page) || 1),
+  ].join("|");
+  const cached = JAVDB_PUBLIC_SEARCH_PAGE_CACHE.read(key);
+  if (isJavdbPublicSearchPage(cached)) return cached;
+
+  return JAVDB_PUBLIC_SEARCH_PAGE_CACHE.fetch(key, async () => {
+    const current = JAVDB_PUBLIC_SEARCH_PAGE_CACHE.read(key);
+    if (isJavdbPublicSearchPage(current)) return current;
+    const shared = await edgeCacheRead(EDGE_NAMESPACE_PUBLIC_SEARCH, key);
+    if (isJavdbPublicSearchPage(shared)) {
+      JAVDB_PUBLIC_SEARCH_PAGE_CACHE.write(key, shared);
+      return shared;
+    }
+
+    const result = await loadJavdbPublicSearchPage(
+      searchTerm,
+      page,
+      fetchImpl,
+      deadline,
+      env,
+    );
+    if (isJavdbPublicSearchPage(result)) {
+      await edgeCacheWrite(
+        EDGE_NAMESPACE_PUBLIC_SEARCH,
+        key,
+        result,
+        JAVDB_PUBLIC_SEARCH_PAGE_CACHE_TTL_MS / 1000,
+      );
+    }
+    return result;
+  });
 }
 
 function movieMatchesExactSearch(movie, code) {
@@ -9991,6 +10087,7 @@ async function collectSearchRoundMovies(options) {
     maxPages: SEARCH_MAX_SOURCE_PAGES,
     pageSize: SEARCH_SOURCE_PAGE_SIZE,
     needAll: needsFullCatalog && !exactCode,
+    concurrency: needsFullCatalog && !exactCode ? SOURCE_PAGE_CONCURRENCY : 1,
     initialConcurrency: 1,
     deadline,
     enough: () => exactCode
@@ -10030,6 +10127,7 @@ async function collectSearchRoundMovies(options) {
             page,
             fetchImpl,
             deadline,
+            env,
           );
         } catch (error) {
           publicError = error;
@@ -20609,6 +20707,7 @@ export function resetEmbyCachesForTests() {
   PARTIAL_RESOLVE_CACHE.clear();
   RESOLVE_SUBTITLE_CACHE.clear();
   LIST_CACHE.clear();
+  JAVDB_PUBLIC_SEARCH_PAGE_CACHE.clear();
   LIST_WINDOW_CACHE.clear();
   API_TOKEN_CACHE.clear();
   SHARED_API_TOKEN_CACHE.clear();
