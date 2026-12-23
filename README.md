@@ -202,6 +202,7 @@ npx wrangler deploy --config=wrangler.worker.jsonc --dry-run
 | `EMBY_GUEST_TOKEN` | `bbjavdb-guest` | 访客播放会话使用的本地令牌 |
 | `JAVDB_SHARED_USERNAME` | 空 | 可选：服务端自动登录 JavDB 的共享账号；配置后 Emby 访客也能访问详情/搜索 |
 | `JAVDB_SHARED_PASSWORD` | 空 | 与共享账号配套的密码，只放服务端环境变量，不要写进前端或仓库 |
+| `JAVDB_PUBLIC_SEARCH_ONLY` | `false` | 设为 `true` 时，未配置 JavDB token 的访客搜索只走公开网页；Worker/Pages 部署配置已设为 `true` |
 | `JAVSTRM_ORIGIN` | 空 | 可选：独立 Javstrm 播放解析 Worker 的地址；该 Worker 必须已部署并配置有效的 JavDB 授权 |
 | `JAVSTRM_RESOLVE_PATH` | 自动 | 可选：独立解析 Worker 的接口路径；设置 `JAVSTRM_ORIGIN` 后默认使用 `/api/resolve` |
 | `ITEM_DETAIL_RESOLVE_BUDGET_MS` | `8000` | 详情请求内等待播放源解析的毫秒数；当前部署设为 `2000`，超时后先返回资源详情并后台继续解析 |

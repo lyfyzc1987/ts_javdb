@@ -9894,6 +9894,8 @@ async function collectSearchRoundMovies(options) {
   // 单字关键词要补 "*" 上游才返回结果（见 upstreamSearchQuery 注释）。
   const upstreamQuery = upstreamSearchQuery(searchTerm, exactCode);
   const pageHasMore = new Map();
+  const publicOnlyGuestSearch = !upstreamToken &&
+    String(env.JAVDB_PUBLIC_SEARCH_ONLY || "").toLowerCase() === "true";
 
   return fetchPagesInParallel({
     maxPages: SEARCH_MAX_SOURCE_PAGES,
@@ -9907,25 +9909,27 @@ async function collectSearchRoundMovies(options) {
     fetchPage: async (page) => {
       let apiMovies = [];
       let apiError = null;
-      try {
-        apiMovies = moviesFromPayload(await javdbRequest("/v2/search", env, fetchImpl, {
-          query: {
-            q: upstreamQuery,
-            page,
-            type: "movie",
-            movie_filter_by: filterBy,
-            limit: SEARCH_SOURCE_PAGE_SIZE,
-          },
-          token: upstreamToken,
-          deadline,
-        }));
-      } catch (error) {
-        apiError = error;
+      if (!publicOnlyGuestSearch) {
+        try {
+          apiMovies = moviesFromPayload(await javdbRequest("/v2/search", env, fetchImpl, {
+            query: {
+              q: upstreamQuery,
+              page,
+              type: "movie",
+              movie_filter_by: filterBy,
+              limit: SEARCH_SOURCE_PAGE_SIZE,
+            },
+            token: upstreamToken,
+            deadline,
+          }));
+        } catch (error) {
+          apiError = error;
+        }
       }
 
       const apiHasExactMatch = exactCode &&
         apiMovies.some((movie) => movieMatchesExactSearch(movie, exactCode));
-      const shouldFetchPublic = Boolean(apiError) ||
+      const shouldFetchPublic = publicOnlyGuestSearch || Boolean(apiError) ||
         (apiMovies.length < SEARCH_SOURCE_PAGE_SIZE && !apiHasExactMatch);
       let publicPage = null;
       let publicError = null;
@@ -9952,7 +9956,7 @@ async function collectSearchRoundMovies(options) {
         throw error;
       }
       pageHasMore.set(page, {
-        apiAvailable: !apiError,
+        apiAvailable: !publicOnlyGuestSearch && !apiError,
         apiCount: apiMovies.length,
         api: apiMovies.length >= SEARCH_SOURCE_PAGE_SIZE,
         publicAvailable: Boolean(publicPage),

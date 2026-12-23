@@ -1489,6 +1489,51 @@ test("searches anonymous JavDB HTML when the API succeeds with an empty result",
   );
 });
 
+test("uses public JavDB HTML directly for guest searches when configured", async () => {
+  resetEmbyCachesForTests();
+  let apiCalls = 0;
+  let publicCalls = 0;
+  const fetchImpl = async (url) => {
+    const target = new URL(String(url));
+    if (target.hostname === "guest-api.example") {
+      apiCalls += 1;
+      throw new Error("anonymous API should be skipped");
+    }
+    if (target.hostname === "javdb.com") {
+      publicCalls += 1;
+      return new Response(`
+        <!doctype html><html><body><div class="movie-list"><div class="item">
+          <a href="/v/guest-1" class="box" title="Guest public result">
+            <div class="cover"><span class="tag-can-play">Playable</span>
+              <img src="https://c0.jdbstatic.com/covers/gu/guest-1.jpg" />
+            </div>
+            <div class="video-title"><strong>GUEST-001</strong> Public result</div>
+          </a>
+        </div></div></body></html>`);
+    }
+    throw new Error(`unexpected guest search request: ${target}`);
+  };
+
+  const response = await handleProxy(
+    new Request(
+      "https://clone.example/emby/Items?SearchTerm=GUEST-001&Recursive=true&IncludeItemTypes=Movie&Limit=10",
+    ),
+    {
+      JAVDB_API_ORIGIN: "https://guest-api.example/api",
+      JAVDB_PUBLIC_SEARCH_ONLY: "true",
+    },
+    {},
+    fetchImpl,
+  );
+  const payload = await response.json();
+
+  assert.equal(response.status, 200);
+  assert.equal(payload.TotalRecordCount, 1);
+  assert.equal(payload.Items[0].Id, "guest-1");
+  assert.equal(apiCalls, 0);
+  assert.equal(publicCalls, 1);
+});
+
 test("uses complete JavDB API pages without adding a Jina request for each page", async () => {
   resetEmbyCachesForTests();
   const publicPages = [];
