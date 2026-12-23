@@ -19445,8 +19445,21 @@ async function handleEmbyInternal(request, env = {}, fetchImpl = fetch, ctx = nu
               });
               return jsonResponse(bridged);
             }
+            console.warn(JSON.stringify({
+              message: "Pages search bridge returned an invalid payload",
+              status: bridgeResponse.status,
+            }));
+          } else {
+            console.warn(JSON.stringify({
+              message: "Pages search bridge returned an error",
+              status: bridgeResponse.status,
+            }));
           }
-        } catch {
+        } catch (error) {
+          console.warn(JSON.stringify({
+            message: "Pages search bridge request failed",
+            error: error instanceof Error ? error.message : String(error),
+          }));
           // Fall back to the local resolver if the optional Pages search bridge is down.
         }
       }
