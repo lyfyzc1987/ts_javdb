@@ -9693,9 +9693,10 @@ function javdbHtmlAnchorTexts(html) {
 }
 
 function parseJavdbPublicSearchPage(html, currentPage = 1) {
+  const sourceHtml = String(html || "");
   const movies = [];
   const seen = new Set();
-  for (const match of String(html || "").matchAll(/<a\b([^>]*)>([\s\S]*?)<\/a>/gi)) {
+  for (const match of sourceHtml.matchAll(/<a\b([^>]*)>([\s\S]*?)<\/a>/gi)) {
     const attrs = match[1] || "";
     const classes = javdbHtmlAttribute(attrs, "class").split(/\s+/);
     if (!classes.includes("box")) continue;
@@ -9743,7 +9744,7 @@ function parseJavdbPublicSearchPage(html, currentPage = 1) {
     seen.add(id);
   }
 
-  const hasNextPage = [...String(html || "").matchAll(/href=["']([^"']+)["']/gi)]
+  const hasNextPage = [...sourceHtml.matchAll(/href=["']([^"']+)["']/gi)]
     .some((match) => {
       const href = decodeJavdbHtmlEntities(match[1]).replace(/&amp;/g, "&");
       try {
@@ -9753,7 +9754,9 @@ function parseJavdbPublicSearchPage(html, currentPage = 1) {
         return false;
       }
     });
-  return { movies, hasNextPage };
+  const isSearchPage = movies.length > 0 ||
+    /class=["'][^"']*\b(?:movie-list|empty-message)\b[^"']*["']/i.test(sourceHtml);
+  return { movies, hasNextPage, isSearchPage };
 }
 
 async function fetchJavdbPublicSearchPage(searchTerm, page, fetchImpl, deadline = 0) {
@@ -9764,7 +9767,6 @@ async function fetchJavdbPublicSearchPage(searchTerm, page, fetchImpl, deadline 
     ? Math.max(0, deadline - Date.now())
     : SELF_HOSTED_PAGE_TIMEOUT_MS;
   const directBudget = Math.min(2500, pageBudget());
-  let directResult = null;
   if (directBudget > 0) {
     try {
       const html = await fetchSelfHostedPageText(
@@ -9782,8 +9784,8 @@ async function fetchJavdbPublicSearchPage(searchTerm, page, fetchImpl, deadline 
       if (!/<(?:!doctype\s+html|html|a)\b/i.test(html)) {
         throw new Error("JavDB public search returned non-HTML");
       }
-      directResult = parseJavdbPublicSearchPage(html, page);
-      if (directResult.movies.length) return directResult;
+      const parsed = parseJavdbPublicSearchPage(html, page);
+      if (parsed.isSearchPage) return parsed;
     } catch {
       // JavDB may answer anonymous edge requests with a login page. Retry through
       // Jina's HTML response, which preserves the public movie cards for parsing.
@@ -9792,34 +9794,30 @@ async function fetchJavdbPublicSearchPage(searchTerm, page, fetchImpl, deadline 
 
   const jinaBudget = pageBudget();
   if (jinaBudget <= 0) {
-    if (directResult) return directResult;
     throw new Error("JavDB public search deadline reached");
   }
   const jinaUrl = new URL(
     `${JINA_READER_ORIGIN}/http://javdb.com${url.pathname}${url.search}`,
   );
-  try {
-    const html = await fetchSelfHostedPageText(
-      fetchImpl,
-      jinaUrl,
-      {
-        accept: "text/html",
-        "x-respond-with": "html",
-        "user-agent": SELF_HOSTED_PAGE_USER_AGENT,
-      },
-      Math.min(SELF_HOSTED_PAGE_TIMEOUT_MS, jinaBudget),
-      { maxAttempts: 1 },
-    );
-    if (!/<(?:!doctype\s+html|html|a)\b/i.test(html)) {
-      throw new Error("JavDB reader returned non-HTML");
-    }
-    const publicResult = parseJavdbPublicSearchPage(html, page);
-    if (publicResult.movies.length || !directResult) return publicResult;
-    return directResult;
-  } catch (error) {
-    if (directResult) return directResult;
-    throw error;
+  const html = await fetchSelfHostedPageText(
+    fetchImpl,
+    jinaUrl,
+    {
+      accept: "text/html",
+      "x-respond-with": "html",
+      "user-agent": SELF_HOSTED_PAGE_USER_AGENT,
+    },
+    Math.min(SELF_HOSTED_PAGE_TIMEOUT_MS, jinaBudget),
+    { maxAttempts: 1 },
+  );
+  if (!/<(?:!doctype\s+html|html|a)\b/i.test(html)) {
+    throw new Error("JavDB reader returned non-HTML");
   }
+  const publicResult = parseJavdbPublicSearchPage(html, page);
+  if (!publicResult.isSearchPage) {
+    throw new Error("JavDB reader did not return a search results page");
+  }
+  return publicResult;
 }
 
 function movieMatchesExactSearch(movie, code) {
@@ -9909,6 +9907,11 @@ async function collectSearchRoundMovies(options) {
         : null;
       if (apiResult.status === "rejected" && !publicPage) {
         throw apiResult.reason;
+      }
+      if (apiMovies.length === 0 && !publicPage) {
+        throw publicResult.status === "rejected"
+          ? publicResult.reason
+          : new Error("JavDB search sources are temporarily unavailable");
       }
       pageHasMore.set(page, {
         apiAvailable: apiResult.status === "fulfilled",
@@ -11169,7 +11172,7 @@ async function getMoviePage(query, env, fetchImpl, token = "", options = {}) {
   // 同一页数据短时间内直接复用：客户端返回再进、翻页回退、重复请求都不再回源。
   const cacheKey = [
     // 版本化列表键，避免旧部署留下的空/缺量快照继续被新客户端命中。
-    "movie-page-v4",
+    "movie-page-v5",
     apiOrigin(env),
     upstreamToken ? "u" : "g",
     requestedParentId,
@@ -11208,7 +11211,7 @@ async function getMoviePage(query, env, fetchImpl, token = "", options = {}) {
   };
   // 全量扫描的结果与 StartIndex 无关：整轮只扫一次，翻页从窗口里切。
   const scanWindowKey = [
-    "movie-scan-v3",
+    "movie-scan-v4",
     apiOrigin(env),
     upstreamToken ? "u" : "g",
     requestedParentId,
@@ -11317,6 +11320,9 @@ async function loadMovieCatalogPage(options) {
         deadline,
         acceptMovie: (movie) => library.matches(movie),
       });
+    }
+    if (!matchingMovies.length && !sourceExhausted) {
+      throw new Error("JavDB search is temporarily unavailable; retry the request");
     }
   } else {
     sourceExhausted = await fetchPagesInParallel({

@@ -1230,6 +1230,7 @@ test("parses public JavDB search cards and pagination without authentication", (
   const result = parseJavdbPublicSearchPageForTests(html, 1);
 
   assert.equal(result.hasNextPage, true);
+  assert.equal(result.isSearchPage, true);
   assert.equal(result.movies.length, 1);
   assert.equal(result.movies[0].id, "DR50v3");
   assert.equal(result.movies[0].number, "HAWA-391");
@@ -1237,6 +1238,14 @@ test("parses public JavDB search cards and pagination without authentication", (
   assert.equal(result.movies[0].has_cnsub, true);
   assert.deepEqual(result.movies[0].tags, ["中文字幕", "Drama"]);
   assert.equal(result.movies[0].cover_url, "https://c0.jdbstatic.com/covers/dr/DR50v3.jpg");
+  assert.equal(
+    parseJavdbPublicSearchPageForTests('<div class="empty-message">No results</div>').isSearchPage,
+    true,
+  );
+  assert.equal(
+    parseJavdbPublicSearchPageForTests('<html><title>Login</title></html>').isSearchPage,
+    false,
+  );
 });
 
 test("parses public JavDB detail metadata and preview images without authentication", () => {
@@ -1419,6 +1428,48 @@ test("searches anonymous JavDB HTML when the API succeeds with an empty result",
     requests.some((request) => request.host === "r.jina.ai" && /page=2/.test(request.query)),
     true,
   );
+});
+
+test("does not turn a JavDB login page and reader outage into a zero-result search", async () => {
+  resetEmbyCachesForTests();
+  const fetchImpl = async (url, init = {}) => {
+    const target = new URL(String(url));
+    const headers = new Headers(init.headers);
+    if (target.hostname === "search-outage.example" && target.pathname === "/api/v2/devices") {
+      return new Response(JSON.stringify({
+        success: 1,
+        data: { device_id: "fixture-device", device_secret: "fixture-secret" },
+      }));
+    }
+    if (target.hostname === "search-outage.example" && target.pathname === "/api/v2/search") {
+      if (headers.has("jdsignature")) {
+        return new Response(JSON.stringify({ action: "UpgradeRequired", success: 0 }));
+      }
+      return new Response(JSON.stringify({ success: 1, data: { movies: [] } }));
+    }
+    if (target.hostname === "javdb.com") {
+      return new Response(
+        "<html><title>Login | JavDB</title><body>Login required</body></html>",
+        { headers: { "content-type": "text/html" } },
+      );
+    }
+    if (target.hostname === "r.jina.ai") {
+      return new Response("Reader temporarily unavailable", { status: 503 });
+    }
+    throw new Error(`unexpected search outage request: ${target}`);
+  };
+
+  const response = await handleProxy(
+    new Request(
+      "https://clone.example/emby/Items?SearchTerm=%E6%97%A0%E6%AD%A4%E8%B5%84%E6%BA%90&Recursive=true&IncludeItemTypes=Movie&Limit=10",
+    ),
+    { JAVDB_API_ORIGIN: "https://search-outage.example/api" },
+    {},
+    fetchImpl,
+  );
+
+  assert.equal(response.status, 502);
+  assert.match((await response.json()).Message, /temporarily unavailable/i);
 });
 
 test("serves Emby system metadata without contacting the upstream", async () => {
@@ -3453,6 +3504,11 @@ test("uses a shared JavDB token for guest catalog requests when configured", asy
     },
     {},
     async (url, init) => {
+      if (new URL(String(url)).hostname === "javdb.com") {
+        return new Response('<html><body><div class="empty-message">No results</div></body></html>', {
+          headers: { "content-type": "text/html; charset=utf-8" },
+        });
+      }
       if (url.includes("/v1/sessions")) {
         if (!init.headers.has("jdsignature")) {
           return new Response(JSON.stringify({ success: 0 }), { status: 401 });
@@ -3481,7 +3537,12 @@ test("keeps guest catalog requests anonymous when no shared account is configure
     new Request("https://clone.example/Items?SearchTerm=TEST&Limit=1"),
     {},
     {},
-    async (_url, init) => {
+    async (url, init) => {
+      if (new URL(String(url)).hostname === "javdb.com") {
+        return new Response('<html><body><div class="empty-message">No results</div></body></html>', {
+          headers: { "content-type": "text/html; charset=utf-8" },
+        });
+      }
       authorization = init.headers.get("authorization");
       return new Response(JSON.stringify({ success: 1, data: { movies: [] } }));
     },
@@ -3496,6 +3557,11 @@ test("does not use Javtiful to fill catalog or search results", async () => {
   const fetchImpl = async (url) => {
     const target = String(url);
     if (target.startsWith("https://javtiful.com/")) javtifulCalls += 1;
+    if (target.startsWith("https://javdb.com/")) {
+      return new Response('<html><body><div class="empty-message">No results</div></body></html>', {
+        headers: { "content-type": "text/html; charset=utf-8" },
+      });
+    }
     return new Response(
       JSON.stringify({ action: "UpgradeRequired", message: "UpgradeRequired" }),
       { headers: { "content-type": "application/json" } },
