@@ -1340,6 +1340,87 @@ test("falls back to anonymous public JavDB HTML when API search requires a JWT",
   );
 });
 
+test("searches anonymous JavDB HTML when the API succeeds with an empty result", async () => {
+  resetEmbyCachesForTests();
+  const htmlByPage = new Map([
+    [1, `
+      <div class="movie-list"><div class="item">
+        <a href="/v/mother-1" class="box" title="Mother playable">
+          <div class="cover"><span class="tag-can-play">Playable</span>
+            <img src="https://c0.jdbstatic.com/covers/mo/mother-1.jpg" />
+          </div>
+          <div class="video-title"><strong>MOTHER-001</strong> Playable result</div>
+        </a>
+      </div><div class="item">
+        <a href="/v/mother-locked" class="box" title="Mother unavailable">
+          <div class="cover"><img src="https://c0.jdbstatic.com/covers/mo/mother-locked.jpg" /></div>
+          <div class="video-title"><strong>MOTHER-002</strong> No source</div>
+        </a>
+      </div></div>
+      <a href="/?page=2&amp;q=%E6%AF%8D">Next</a>`,
+    ],
+    [2, `
+      <div class="movie-list"><div class="item">
+        <a href="/v/mother-3" class="box" title="Mother playable two">
+          <div class="cover"><span class="tag-can-play">Playable</span>
+            <img src="https://c0.jdbstatic.com/covers/mo/mother-3.jpg" />
+          </div>
+          <div class="video-title"><strong>MOTHER-003</strong> Playable result two</div>
+        </a>
+      </div></div>`,
+    ],
+  ]);
+  const requests = [];
+  const fetchImpl = async (url, init = {}) => {
+    const target = new URL(String(url));
+    const headers = new Headers(init.headers);
+    requests.push({ host: target.hostname, path: target.pathname, query: target.search });
+    if (target.hostname === "html-empty-api.example" && target.pathname === "/api/v2/devices") {
+      return new Response(JSON.stringify({
+        success: 1,
+        data: { device_id: "fixture-device", device_secret: "fixture-secret" },
+      }));
+    }
+    if (target.hostname === "html-empty-api.example" && target.pathname === "/api/v2/search") {
+      if (headers.has("jdsignature")) {
+        return new Response(JSON.stringify({ action: "UpgradeRequired", success: 0 }));
+      }
+      return new Response(JSON.stringify({ success: 1, data: { movies: [] } }));
+    }
+    if (target.hostname === "javdb.com") {
+      return new Response(
+        "<html><title>Login | JavDB</title><body>Login required</body></html>",
+        { headers: { "content-type": "text/html" } },
+      );
+    }
+    if (target.hostname === "r.jina.ai") {
+      const page = Number(target.searchParams.get("page") || 1);
+      return new Response(htmlByPage.get(page) || "<html><div class=movie-list></div></html>", {
+        headers: { "content-type": "text/html" },
+      });
+    }
+    throw new Error(`unexpected anonymous search request: ${target}`);
+  };
+
+  const response = await handleProxy(
+    new Request(
+      "https://clone.example/emby/Items?SearchTerm=%E6%AF%8D&Recursive=true&IncludeItemTypes=Movie&Limit=10",
+    ),
+    { JAVDB_API_ORIGIN: "https://html-empty-api.example/api" },
+    {},
+    fetchImpl,
+  );
+  const payload = await response.json();
+
+  assert.equal(response.status, 200);
+  assert.equal(payload.TotalRecordCount, 2);
+  assert.deepEqual(payload.Items.map((item) => item.Id), ["mother-1", "mother-3"]);
+  assert.equal(
+    requests.some((request) => request.host === "r.jina.ai" && /page=2/.test(request.query)),
+    true,
+  );
+});
+
 test("serves Emby system metadata without contacting the upstream", async () => {
   const response = await handleProxy(
     new Request("https://clone.example/emby/System/Info/Public"),
@@ -2128,7 +2209,10 @@ test("returns every playable movie for a global search without a ParentId", asyn
     {},
     {},
     async (url) => {
-      filters.push(new URL(String(url)).searchParams.get("movie_filter_by"));
+      const target = new URL(String(url));
+      if (target.hostname === "jdforrepam.com") {
+        filters.push(target.searchParams.get("movie_filter_by"));
+      }
       return new Response(
         JSON.stringify({ success: 1, data: { movies } }),
         { headers: { "content-type": "application/json" } },
@@ -2339,7 +2423,10 @@ test("keeps a ParentId search inside that single library", async () => {
     {},
     {},
     async (url) => {
-      filters.push(new URL(String(url)).searchParams.get("movie_filter_by"));
+      const target = new URL(String(url));
+      if (target.hostname === "jdforrepam.com") {
+        filters.push(target.searchParams.get("movie_filter_by"));
+      }
       return new Response(
         JSON.stringify({
           success: 1,
@@ -3375,7 +3462,9 @@ test("uses a shared JavDB token for guest catalog requests when configured", asy
           JSON.stringify({ success: 1, data: { token: "shared-jwt" } }),
         );
       }
-      authorization = init.headers.get("authorization");
+      if (url.includes("jdforrepam.com/api/")) {
+        authorization = init.headers.get("authorization");
+      }
       return new Response(JSON.stringify({ success: 1, data: { movies: [] } }));
     },
   );

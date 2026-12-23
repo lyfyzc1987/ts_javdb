@@ -9760,16 +9760,66 @@ async function fetchJavdbPublicSearchPage(searchTerm, page, fetchImpl, deadline 
   const url = new URL(page > 1 ? "/" : "/search", JAVDB_PUBLIC_ORIGIN);
   url.searchParams.set("q", String(searchTerm || "").trim());
   if (page > 1) url.searchParams.set("page", String(page));
-  const remaining = deadline > 0 ? deadline - Date.now() : SELF_HOSTED_PAGE_TIMEOUT_MS;
-  if (remaining <= 0) throw new Error("JavDB public search deadline reached");
-  const html = await fetchSelfHostedPageText(
-    fetchImpl,
-    url,
-    { accept: "text/html", "user-agent": SELF_HOSTED_PAGE_USER_AGENT },
-    Math.min(SELF_HOSTED_PAGE_TIMEOUT_MS, remaining),
-    { maxAttempts: 1 },
+  const pageBudget = () => deadline > 0
+    ? Math.max(0, deadline - Date.now())
+    : SELF_HOSTED_PAGE_TIMEOUT_MS;
+  const directBudget = Math.min(2500, pageBudget());
+  let directResult = null;
+  if (directBudget > 0) {
+    try {
+      const html = await fetchSelfHostedPageText(
+        fetchImpl,
+        url,
+        {
+          accept: "text/html,application/xhtml+xml",
+          "user-agent":
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 " +
+            "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+        },
+        directBudget,
+        { maxAttempts: 1 },
+      );
+      if (!/<(?:!doctype\s+html|html|a)\b/i.test(html)) {
+        throw new Error("JavDB public search returned non-HTML");
+      }
+      directResult = parseJavdbPublicSearchPage(html, page);
+      if (directResult.movies.length) return directResult;
+    } catch {
+      // JavDB may answer anonymous edge requests with a login page. Retry through
+      // Jina's HTML response, which preserves the public movie cards for parsing.
+    }
+  }
+
+  const jinaBudget = pageBudget();
+  if (jinaBudget <= 0) {
+    if (directResult) return directResult;
+    throw new Error("JavDB public search deadline reached");
+  }
+  const jinaUrl = new URL(
+    `${JINA_READER_ORIGIN}/http://javdb.com${url.pathname}${url.search}`,
   );
-  return parseJavdbPublicSearchPage(html, page);
+  try {
+    const html = await fetchSelfHostedPageText(
+      fetchImpl,
+      jinaUrl,
+      {
+        accept: "text/html",
+        "x-respond-with": "html",
+        "user-agent": SELF_HOSTED_PAGE_USER_AGENT,
+      },
+      Math.min(SELF_HOSTED_PAGE_TIMEOUT_MS, jinaBudget),
+      { maxAttempts: 1 },
+    );
+    if (!/<(?:!doctype\s+html|html|a)\b/i.test(html)) {
+      throw new Error("JavDB reader returned non-HTML");
+    }
+    const publicResult = parseJavdbPublicSearchPage(html, page);
+    if (publicResult.movies.length || !directResult) return publicResult;
+    return directResult;
+  } catch (error) {
+    if (directResult) return directResult;
+    throw error;
+  }
 }
 
 function movieMatchesExactSearch(movie, code) {
@@ -9818,7 +9868,7 @@ async function collectSearchRoundMovies(options) {
 
   // 单字关键词要补 "*" 上游才返回结果（见 upstreamSearchQuery 注释）。
   const upstreamQuery = upstreamSearchQuery(searchTerm, exactCode);
-  const publicPageHasMore = new Map();
+  const pageHasMore = new Map();
 
   return fetchPagesInParallel({
     maxPages: SEARCH_MAX_SOURCE_PAGES,
@@ -9830,33 +9880,50 @@ async function collectSearchRoundMovies(options) {
       ? movies.some((movie) => movieMatchesExactSearch(movie, exactCode))
       : movies.length >= requiredCount,
     fetchPage: async (page) => {
-      try {
-        return moviesFromPayload(await javdbRequest("/v2/search", env, fetchImpl, {
-          query: {
-            q: upstreamQuery,
-            page,
-            type: "movie",
-            movie_filter_by: filterBy,
-            limit: SEARCH_SOURCE_PAGE_SIZE,
-          },
-          token: upstreamToken,
-          deadline,
-        }));
-      } catch (error) {
-        if (!isJavdbAuthRequiredError(error)) throw error;
-        const fallback = await fetchJavdbPublicSearchPage(
-          searchTerm,
+      const apiTask = javdbRequest("/v2/search", env, fetchImpl, {
+        query: {
+          q: upstreamQuery,
           page,
-          fetchImpl,
-          deadline,
-        );
-        publicPageHasMore.set(page, fallback.hasNextPage);
-        return fallback.movies;
+          type: "movie",
+          movie_filter_by: filterBy,
+          limit: SEARCH_SOURCE_PAGE_SIZE,
+        },
+        token: upstreamToken,
+        deadline,
+      });
+      const publicTask = fetchJavdbPublicSearchPage(
+        searchTerm,
+        page,
+        fetchImpl,
+        deadline,
+      );
+      const [apiResult, publicResult] = await Promise.allSettled([
+        apiTask,
+        publicTask,
+      ]);
+      const apiMovies = apiResult.status === "fulfilled"
+        ? moviesFromPayload(apiResult.value)
+        : [];
+      const publicPage = publicResult.status === "fulfilled"
+        ? publicResult.value
+        : null;
+      if (apiResult.status === "rejected" && !publicPage) {
+        throw apiResult.reason;
       }
+      pageHasMore.set(page, {
+        apiAvailable: apiResult.status === "fulfilled",
+        api: apiMovies.length >= SEARCH_SOURCE_PAGE_SIZE,
+        publicAvailable: Boolean(publicPage),
+        public: Boolean(publicPage?.hasNextPage),
+      });
+      return [...apiMovies, ...(publicPage?.movies || [])];
     },
-    isPageExhausted: (pageMovies, page) => publicPageHasMore.has(page)
-      ? !publicPageHasMore.get(page)
-      : pageMovies.length < SEARCH_SOURCE_PAGE_SIZE,
+    isPageExhausted: (_pageMovies, page) => {
+      const status = pageHasMore.get(page);
+      return Boolean(status) &&
+        (!status.apiAvailable || !status.api) &&
+        (!status.publicAvailable || !status.public);
+    },
     collect: (pageMovies) => {
       for (const movie of pageMovies) {
         if (!acceptMovie(movie) && !movieMatchesExactSearch(movie, exactCode)) {
@@ -11102,7 +11169,7 @@ async function getMoviePage(query, env, fetchImpl, token = "", options = {}) {
   // 同一页数据短时间内直接复用：客户端返回再进、翻页回退、重复请求都不再回源。
   const cacheKey = [
     // 版本化列表键，避免旧部署留下的空/缺量快照继续被新客户端命中。
-    "movie-page-v3",
+    "movie-page-v4",
     apiOrigin(env),
     upstreamToken ? "u" : "g",
     requestedParentId,
@@ -11141,7 +11208,7 @@ async function getMoviePage(query, env, fetchImpl, token = "", options = {}) {
   };
   // 全量扫描的结果与 StartIndex 无关：整轮只扫一次，翻页从窗口里切。
   const scanWindowKey = [
-    "movie-scan-v2",
+    "movie-scan-v3",
     apiOrigin(env),
     upstreamToken ? "u" : "g",
     requestedParentId,

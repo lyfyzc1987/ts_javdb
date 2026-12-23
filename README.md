@@ -202,6 +202,8 @@ npx wrangler deploy --config=wrangler.worker.jsonc --dry-run
 | `EMBY_GUEST_TOKEN` | `bbjavdb-guest` | 访客播放会话使用的本地令牌 |
 | `JAVDB_SHARED_USERNAME` | 空 | 可选：服务端自动登录 JavDB 的共享账号；配置后 Emby 访客也能访问详情/搜索 |
 | `JAVDB_SHARED_PASSWORD` | 空 | 与共享账号配套的密码，只放服务端环境变量，不要写进前端或仓库 |
+| `JAVSTRM_ORIGIN` | 空 | 可选：独立 Javstrm 播放解析 Worker 的地址；该 Worker 必须已部署并配置有效的 JavDB 授权 |
+| `JAVSTRM_RESOLVE_PATH` | 自动 | 可选：独立解析 Worker 的接口路径；设置 `JAVSTRM_ORIGIN` 后默认使用 `/api/resolve` |
 | `ITEM_DETAIL_RESOLVE_BUDGET_MS` | `8000` | 详情请求内等待播放源解析的毫秒数；当前部署设为 `2000`，超时后先返回资源详情并后台继续解析 |
 | `PLAYBACK_INFO_RESOLVE_BUDGET_MS` | `8000` | 点击播放时等待线路解析的毫秒数，与详情首屏预算分开控制 |
 | `EXTRA_MEDIA_HOSTS` | 空 | 额外允许代理的媒体域名，多个域名用英文逗号分隔 |
@@ -355,8 +357,11 @@ npx wrangler pages functions build --outdir=.wrangler/pages-functions-build
 
 - JavDB App API 改用当前 `X-JD v2` 签名：首次遇到旧签名 `UpgradeRequired` 时，服务端自动登记匿名设备，设备凭据只保存在服务端 D1/内存中，不需要真实 JavDB 账号。
 - JavDB API 搜索和详情仍要求 JWT 时，搜索改用 JavDB 公开网页，详情改用公开影片页补齐番号、封面、上映日期、演员、标签和预览艺术图；播放线路继续走现有解析链。
+- 搜索同时合并 API 与 JavDB 公开网页结果；直连返回登录页时通过 Jina 的 HTML 响应读取公开卡片，并按来源分页状态扫描，避免 API 成功但返回空列表时客户端显示 0 项。
 - Javtiful 不再作为片库或搜索兜底，只保留为现有播放线路解析来源。
 - 加入 JavDB 公共封面域名白名单，修复客户端搜索结果和片库列表封面空白；升级列表缓存版本，避免旧部署留下的空搜索快照影响带排序的番号搜索。
+
+播放源说明：旧解析地址 `catembylegacy.fastcdn.dpdns.org` 目前会把解析请求重定向到 `/about`。`JAVSTRM_ORIGIN` 指向的独立 Worker 需要单独部署和配置 JavDB 授权，当前 Cloudflare 账号中没有该 Worker。因此像 RCTD-740 这类资源目前只会返回本服务实际解析到的 GetAV 清晰度，服务器 GG、fcjav 和 javgg 线路需要恢复可用的 Javstrm 解析服务后才能出现。
 
 ### 2026-11-19
 
